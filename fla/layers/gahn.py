@@ -17,6 +17,40 @@ if TYPE_CHECKING:
 
     from fla.models.cache_utils import Cache
 
+
+class FusedGateFn(torch.autograd.Function):
+    """g = -exp(A_log) * softplus(x + dt_bias), KDA-style.
+
+    The fp32 arithmetic (softplus / exp) runs inside the function and the result
+    is rounded to the input dtype once; autograd keeps only the raw bf16 input
+    `x`. Doing this eagerly in PyTorch instead materializes a chain of fp32
+    intermediates (softplus input/output) that autograd saves for backward,
+    which costs ~2x more activation memory per gate.
+    """
+
+    @staticmethod
+    def forward(ctx, x, A_log, dt_bias):
+        e = A_log.float().exp().unsqueeze(-1)
+        z = x.float() + dt_bias.float()
+        g = -e * F.softplus(z)
+        ctx.save_for_backward(x, A_log, dt_bias)
+        return g.to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_g):
+        x, A_log, dt_bias = ctx.saved_tensors
+        e = A_log.float().exp().unsqueeze(-1)
+        z = x.float() + dt_bias.float()
+        # softplus'(z) = sigmoid(z), exactly 1 beyond the threshold
+        dg_dz = -e * torch.where(z > 20.0, torch.ones_like(z), torch.sigmoid(z))
+        grad_g = grad_g.float()
+        grad_x = (grad_g * dg_dz).to(x.dtype)
+        # d g / d A_log = -exp(A_log) * softplus(z) = g
+        grad_A_log = (grad_g * -e * F.softplus(z)).sum(dim=(0, 1, 3))
+        grad_dt_bias = (grad_g * dg_dz).sum(dim=(0, 1))
+        return grad_x, grad_A_log.to(A_log.dtype), grad_dt_bias.to(dt_bias.dtype)
+
+
 class GatedAntiHebbAttention(nn.Module):
     def __init__(
         self,
@@ -198,17 +232,29 @@ class GatedAntiHebbAttention(nn.Module):
 
         q, k, v, gkk, gkv, beta_kk, beta_kv, lamb = map(lambda x: rearrange(x, '... (h d) -> ... h d', d=self.head_dim), (q, k, v, gkk, gkv, beta_kk, beta_kv, lamb))
 
-        # change forget gating into log space
-        gkk = -self.A_kk_log.float().exp().unsqueeze(-1) * F.softplus(gkk.float() + self.dt_bias_kk)
-        gkv = -self.A_kv_log.float().exp().unsqueeze(-1) * F.softplus(gkv.float() + self.dt_bias_kv)
+        # change forget gating into log space.
+        # training path: fused KDA-style gate computed in fp32 internally but rounded to bf16
+        # once, so autograd only keeps the raw bf16 projection outputs (not fp32 intermediates).
+        # decode path: original fp32 formula, memory is irrelevant without autograd.
+        if torch.is_grad_enabled():
+            gkk = FusedGateFn.apply(gkk, self.A_kk_log, self.dt_bias_kk)
+            gkv = FusedGateFn.apply(gkv, self.A_kv_log, self.dt_bias_kv)
+            beta_kk = beta_kk.sigmoid()
+            beta_kv = beta_kv.sigmoid()
+            k_kk = beta_kk * k
+            k_kv = beta_kv * k
+            v = beta_kv * v
+        else:
+            gkk = -self.A_kk_log.float().exp().unsqueeze(-1) * F.softplus(gkk.float() + self.dt_bias_kk)
+            gkv = -self.A_kv_log.float().exp().unsqueeze(-1) * F.softplus(gkv.float() + self.dt_bias_kv)
 
-        # beta_kk = torch.exp(0.5 * F.logsigmoid(beta_kk.float()))
-        # beta_kv = torch.exp(0.5 * F.logsigmoid(beta_kv.float()))
-        beta_kk = beta_kk.float().sigmoid()
-        beta_kv = beta_kv.float().sigmoid()
-        k_kk = (beta_kk * k).to(k.dtype)
-        k_kv = (beta_kv * k).to(k.dtype)
-        v = (beta_kv * v).to(k.dtype)
+            # beta_kk = torch.exp(0.5 * F.logsigmoid(beta_kk.float()))
+            # beta_kv = torch.exp(0.5 * F.logsigmoid(beta_kv.float()))
+            beta_kk = beta_kk.float().sigmoid()
+            beta_kv = beta_kv.float().sigmoid()
+            k_kk = (beta_kk * k).to(k.dtype)
+            k_kv = (beta_kv * k).to(k.dtype)
+            v = (beta_kv * v).to(k.dtype)
 
         if last_state is not None:
             h_kk_state, h_kv_state = last_state['recurrent_state']
@@ -237,11 +283,15 @@ class GatedAntiHebbAttention(nn.Module):
         else:
             raise NotImplementedError(f"Not supported mode `{mode}`.")
 
-        resid = q - q_star
-        corr = torch.einsum('hdr,bthd->bthr', self.v.to(resid.dtype), resid)
-        corr = torch.einsum('hrd,bthr->bthd', self.u.to(resid.dtype), F.gelu(corr))
-        q_star = lamb * q + corr
-        q_star = q + alpha.unsqueeze(-1) * (q_star - q)
+        # the correction/mixing chain (two tiny einsums + gelu + elementwise mix)
+        def _correct(q_, q_star_, lamb_, alpha_):
+            resid_ = q_ - q_star_
+            corr_ = torch.einsum('hdr,bthd->bthr', self.v.to(resid_.dtype), resid_)
+            corr_ = torch.einsum('hrd,bthr->bthd', self.u.to(resid_.dtype), F.gelu(corr_))
+            return q_ + alpha_.unsqueeze(-1) * (lamb_ * q_ + corr_ - q_)
+
+        # q_star = torch.utils.checkpoint.checkpoint(_correct, q, q_star, lamb, alpha, use_reentrant=False)
+        q_star = _correct(q, q_star, lamb, alpha)
 
         if mode == 'fused_recurrent':
             o, h_kv_state = fused_recurrent_gla(
