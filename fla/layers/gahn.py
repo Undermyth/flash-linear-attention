@@ -267,7 +267,9 @@ class GatedAntiHebbAttention(nn.Module):
                 v=k_kk,
                 gk=gkk,
                 initial_state=h_kk_state,
-                output_final_state=use_cache
+                output_final_state=use_cache,
+                state_v_first=True,
+                cu_seqlens=cu_seqlens
             )
         elif mode == 'chunk':
             q_star, h_kk_state = chunk_gla(
@@ -300,7 +302,9 @@ class GatedAntiHebbAttention(nn.Module):
                 v=v,
                 gk=gkv,
                 initial_state=h_kv_state,
-                output_final_state=use_cache
+                output_final_state=use_cache,
+                state_v_first=True,
+                cu_seqlens=cu_seqlens
             )
         elif mode == 'chunk':
             o, h_kv_state = chunk_gla(
