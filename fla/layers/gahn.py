@@ -10,6 +10,7 @@ from einops import rearrange
 
 from fla.layers.utils import get_layer_cache, repad_hidden_states, unpad_hidden_states, update_layer_cache
 from fla.modules import FusedRMSNormGated, ShortConvolution
+from fla.modules.norm.l2norm import l2norm
 from fla.ops.gla import chunk_gla, fused_recurrent_gla
 
 if TYPE_CHECKING:
@@ -231,6 +232,8 @@ class GatedAntiHebbAttention(nn.Module):
         lamb = self.lambda_proj(hidden_states).sigmoid() * 2
 
         q, k, v, gkk, gkv, beta_kk, beta_kv, lamb = map(lambda x: rearrange(x, '... (h d) -> ... h d', d=self.head_dim), (q, k, v, gkk, gkv, beta_kk, beta_kv, lamb))
+        q = l2norm(q)
+        k = l2norm(k)
 
         # change forget gating into log space.
         # training path: fused KDA-style gate computed in fp32 internally but rounded to bf16
@@ -290,6 +293,7 @@ class GatedAntiHebbAttention(nn.Module):
             resid_ = q_ - q_star_
             corr_ = torch.einsum('hdr,bthd->bthr', self.v.to(resid_.dtype), resid_)
             corr_ = torch.einsum('hrd,bthr->bthd', self.u.to(resid_.dtype), F.gelu(corr_))
+            # corr_ = resid_    # ablation
             return q_ + alpha_.unsqueeze(-1) * (lamb_ * q_ + corr_ - q_)
 
         # q_star = torch.utils.checkpoint.checkpoint(_correct, q, q_star, lamb, alpha, use_reentrant=False)
