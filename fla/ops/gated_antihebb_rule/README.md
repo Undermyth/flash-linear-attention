@@ -97,3 +97,16 @@ kernel reduces `q_hat` back to the query heads. `dU`/`dV` are accumulated across
 
 Supported domain: `K <= 256`, `V <= 256`, `HV % H == 0`, `chunk_size` in `{32, 64}`, float32 `initial_state`,
 optional `cu_seqlens` for variable-length inputs.
+
+### Recurrent Implementation
+
+`fused_recurrent_gahn` in `fla/ops/gated_antihebb_rule/fused_recurrent.py` is the inference
+counterpart: it replays the same two states token by token and returns the same final states, so a
+chunk forward and a recurrent forward chain over one sequence. It is forward only.
+
+The two loops do not share a program. The modulated query contracts the whole key dimension, so a
+program that owns only a row block of `H` — the only way to keep a `K x K` state resident at
+`K <= 256` — cannot finish the modulation on its own. A decode step is therefore three launches:
+the anti-Hebbian loop (which also writes the gated query and key the later stages read), the
+per-token modulation kernel from `chunk_modulation.py`, and the Hebbian loop (which folds the value
+gate into its streaming load).
