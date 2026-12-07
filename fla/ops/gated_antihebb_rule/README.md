@@ -77,3 +77,23 @@ $$
 $$
 
 The form follows directly as Kimi Delta Attention, and so the chunk implementation.
+
+### Chunk Implementation
+
+`chunk_gahn` in `fla/ops/gated_antihebb_rule/chunk.py` runs the two GLA passes above back to back, with the
+low-rank modulation in between, and no change to any shared kernel:
+
+1. `gate.py` expands `q` to the value heads (`HV`), scales it with `scale`, and applies the fine-grained gates
+   `beta^K_t`, `beta^V_t` to build `q_hat`, `k_tilde` and `v_tilde`.
+2. The anti-Hebbian state `H` is built by `chunk_fwd_h` with `state_v_first=True`, so that `H_t q_hat_t` is the
+   value-first GLA readout. It is read with `chunk_gla_fwd_o_gk` into `o_A`.
+3. `chunk_modulation.py` forms `d = q_hat - o_A`, pushes it through `V`, the exact-erf GELU and `U`, and mixes
+   with `lamb`, `alpha` to produce `q_tilde`. Only `d` is kept for the backward pass.
+4. The Hebbian state `S` is built the same way and read with `q_tilde`, giving `o`.
+
+The backward pass runs the same chain in reverse, merging the two gradient contributions of the shared gated key
+(`dk` of the Hebbian loop and `dv` of the anti-Hebbian loop, whose value is `k_tilde` as well) before the prep
+kernel reduces `q_hat` back to the query heads. `dU`/`dV` are accumulated across tokens with float32 atomics.
+
+Supported domain: `K <= 256`, `V <= 256`, `HV % H == 0`, `chunk_size` in `{32, 64}`, float32 `initial_state`,
+optional `cu_seqlens` for variable-length inputs.
