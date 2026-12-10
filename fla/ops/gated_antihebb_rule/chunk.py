@@ -10,7 +10,7 @@ import torch
 
 from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-from fla.ops.common.gate import fused_beta_sigmoid, fused_beta_sigmoid_bwd
+from fla.ops.common.gate import fused_beta_sigmoid
 from fla.ops.gated_antihebb_rule.chunk_bwd import chunk_gahn_bwd
 from fla.ops.gated_antihebb_rule.chunk_fwd import chunk_gahn_fwd
 from fla.ops.utils.index import prepare_chunk_indices
@@ -96,6 +96,7 @@ class ChunkGAHNFunction(torch.autograd.Function):
             A_log=A_log,
             dt_bias=dt_bias,
             disable_recompute=disable_recompute,
+            return_intermediate_states=return_intermediate_states,
         )
 
         if return_intermediate_states:
@@ -103,7 +104,7 @@ class ChunkGAHNFunction(torch.autograd.Function):
 
         ctx.save_for_backward(
             q, q_rstd, k, k_rstd, v, g_cumsum, g_input,
-            bk_raw, bv_raw, bk, bv, lamb, alpha, u_, v_, A_log, dt_bias,
+            bk_raw, bv_raw, lamb, alpha, u_, v_, A_log, dt_bias,
             k_tilde, v_tilde, q_hat, d, q_tilde,
             h_H, h_S, A_H, A_S, h0, s0, chunk_indices,
         )
@@ -123,10 +124,12 @@ class ChunkGAHNFunction(torch.autograd.Function):
     @autocast_custom_bwd
     def backward(ctx, do: torch.Tensor, dht_H: torch.Tensor, dht_S: torch.Tensor):
         (q, q_rstd, k, k_rstd, v, g_cumsum, g_input,
-         bk_raw, bv_raw, bk, bv, lamb, alpha, u_, v_, A_log, dt_bias,
+         bk_raw, bv_raw, lamb, alpha, u_, v_, A_log, dt_bias,
          k_tilde, v_tilde, q_hat, d, q_tilde,
          h_H, h_S, A_H, A_S, h0, s0, chunk_indices) = ctx.saved_tensors
 
+        # the activated gates are not saved: when `bk`/`bv` are logits,
+        # the prep kernel re-applies the sigmoid, so `dbk`/`dbv` are w.r.t. the raw inputs
         (dq, dk, dv, dbk, dbv, dg, dalpha, dlamb,
          dh0, ds0, dU_, dV_, dA, dbias) = chunk_gahn_bwd(
             q=q,
@@ -134,8 +137,8 @@ class ChunkGAHNFunction(torch.autograd.Function):
             v=v,
             g=g_input,
             g_cumsum=g_cumsum,
-            bk=bk,
-            bv=bv,
+            bk=bk_raw,
+            bv=bv_raw,
             lamb=lamb,
             alpha=alpha,
             u_=u_,
@@ -154,7 +157,7 @@ class ChunkGAHNFunction(torch.autograd.Function):
             A_S=A_S,
             scale=ctx.scale,
             use_gate_in_kernel=ctx.use_gate_in_kernel,
-            use_beta_sigmoid_in_kernel=False,
+            use_beta_sigmoid_in_kernel=ctx.use_beta_sigmoid_in_kernel,
             lower_bound=ctx.lower_bound,
             cu_seqlens=ctx.cu_seqlens,
             chunk_size=ctx.chunk_size,
@@ -166,9 +169,6 @@ class ChunkGAHNFunction(torch.autograd.Function):
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
             dk = l2norm_bwd(k, k_rstd, dk)
-        if ctx.use_beta_sigmoid_in_kernel:
-            dbk = fused_beta_sigmoid_bwd(x=bk_raw, dy=dbk, scale=1.0)
-            dbv = fused_beta_sigmoid_bwd(x=bv_raw, dy=dbv, scale=1.0)
 
         return (
             dq.to(q), dk.to(k), dv.to(v), dg.to(g_input), dbk.to(bk_raw), dbv.to(bv_raw),
@@ -252,8 +252,8 @@ def chunk_gahn(
         chunk_size (int, Optional):
             Chunk size, either 32 or 64. Defaults to 64.
         disable_recompute (bool, Optional):
-            Whether to drop the chunk states and the intra-chunk matrices after
-            the forward pass. Defaults to ``False``.
+            Whether to keep the chunk states and the intra-chunk matrices for the
+            backward pass instead of recomputing them there. Defaults to ``False``.
         return_intermediate_states (bool, Optional):
             Whether to return the per-chunk states. Defaults to ``False``.
 

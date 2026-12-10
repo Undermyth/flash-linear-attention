@@ -46,6 +46,7 @@ def chunk_gahn_fwd(
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     disable_recompute: bool = False,
+    return_intermediate_states: bool = False,
 ):
     B, T, H, K = q.shape
     HV = v.shape[2]
@@ -169,9 +170,12 @@ def chunk_gahn_fwd(
         chunk_indices=chunk_indices,
     )
 
-    if disable_recompute:
-        # the chunk states and the intra-chunk attention matrices are recomputed in backward
-        h_H, h_S, A_H, A_S = None, None, None, None
+    if disable_recompute is False:
+        # the chunk states and the intra-chunk attention matrices are recomputed in the
+        # backward pass, except the per-chunk states returned to the caller
+        A_H, A_S = None, None
+        if not return_intermediate_states:
+            h_H, h_S = None, None
         if use_gate_in_kernel:
             g_cumsum = None
     return o, g_cumsum, A_H, A_S, q_hat, d, q_tilde, k_tilde, v_tilde, h_H, h_S, ht_H, ht_S
