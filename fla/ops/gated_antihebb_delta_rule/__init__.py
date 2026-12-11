@@ -6,9 +6,11 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from .chunk import chunk_gahd
+from .fused_recurrent import fused_recurrent_gahd
 from .naive import naive_recurrent_gahd
 
 __all__ = [
     'chunk_gahd',
+    'fused_recurrent_gahd',
     'naive_recurrent_gahd',
 ]

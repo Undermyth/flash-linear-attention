@@ -13,7 +13,7 @@ from fla.ops.comba import chunk_comba, fused_recurrent_comba
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.delta_rule import chunk_delta_rule, fused_chunk_delta_rule, fused_recurrent_delta_rule
 from fla.ops.forgetting_attn import parallel_forgetting_attn
-from fla.ops.gated_antihebb_delta_rule import chunk_gahd
+from fla.ops.gated_antihebb_delta_rule import chunk_gahd, fused_recurrent_gahd
 from fla.ops.gated_antihebb_rule import chunk_gahn, fused_recurrent_gahn
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule, chunk_gdn, fused_recurrent_gated_delta_rule, fused_recurrent_gdn
 from fla.ops.generalized_delta_rule import (

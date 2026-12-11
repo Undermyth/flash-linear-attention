@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from fla.ops.gated_antihebb_delta_rule import chunk_gahd
+from fla.ops.gated_antihebb_delta_rule import chunk_gahd, fused_recurrent_gahd
 from fla.ops.gated_antihebb_delta_rule.naive import naive_recurrent_gahd
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.utils import IS_NPU, assert_close, device
@@ -394,3 +394,241 @@ def test_chunk_shapes(B: int, T: int, H: int, HV: int, K: int, V: int, R: int, d
     assert_close('S_T', ref[1][1], tri[1][1], RATIO)
     for name in inputs:
         assert_close(f'd{name}', ref_grads[name], tri_grads[name], _ratio(name))
+
+
+@pytest.mark.parametrize(
+    ("B", "T", "H", "HV", "K", "V", "R", "dtype"),
+    [
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-R{}-{}".format(*test))
+        for test in [
+            # a non-power-of-2 head dim and a partial one-token tail
+            (2, 130, 2, 4, 60, 100, 16, torch.bfloat16),
+            (1, 33, 1, 2, 32, 48, 8, torch.bfloat16),
+            # GVA with a grouped query
+            (4, 64, 2, 8, 64, 64, 16, torch.bfloat16),
+            # the largest supported head dims
+            (1, 40, 1, 1, 256, 256, 32, torch.bfloat16),
+            (2, 17, 2, 2, 16, 16, 4, torch.float32),
+        ]
+    ],
+)
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent(B: int, T: int, H: int, HV: int, K: int, V: int, R: int, dtype: torch.dtype):
+    torch.manual_seed(42)
+    inputs = _inputs(B, T, H, HV, K, V, R, dtype)
+
+    ref, (ref_h, ref_s) = naive_recurrent_gahd(**inputs, output_final_state=True)
+    tri, (tri_h, tri_s) = fused_recurrent_gahd(**inputs, output_final_state=True)
+
+    assert_close('o', ref, tri, RATIO)
+    assert_close('H_T', ref_h, tri_h, RATIO)
+    assert_close('S_T', ref_s, tri_s, RATIO)
+
+
+@pytest.mark.parametrize(
+    ("B", "T", "H", "HV", "K", "V", "R", "dtype"),
+    [
+        pytest.param(*test, id="B{}-T{}-H{}-HV{}-K{}-V{}-R{}-{}".format(*test))
+        for test in [
+            (1, 40, 2, 4, 64, 96, 16, torch.bfloat16),
+            (2, 33, 1, 2, 32, 48, 8, torch.bfloat16),
+        ]
+    ],
+)
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_initial_state(B: int, T: int, H: int, HV: int, K: int, V: int, R: int, dtype: torch.dtype):
+    torch.manual_seed(42)
+    inputs = _inputs(B, T, H, HV, K, V, R, dtype)
+    inputs['initial_state'] = (
+        torch.randn(B, HV, K, K, dtype=torch.float32, device=device) * 0.3,
+        torch.randn(B, HV, K, V, dtype=torch.float32, device=device) * 0.3,
+    )
+
+    ref, (ref_h, ref_s) = naive_recurrent_gahd(**inputs, output_final_state=True)
+    tri, (tri_h, tri_s) = fused_recurrent_gahd(**inputs, output_final_state=True)
+
+    assert_close('o', ref, tri, RATIO)
+    assert_close('H_T', ref_h, tri_h, RATIO)
+    assert_close('S_T', ref_s, tri_s, RATIO)
+
+
+@pytest.mark.parametrize(
+    ("H", "HV", "K", "V", "R"),
+    [
+        pytest.param(*test, id="H{}-HV{}-K{}-V{}-R{}".format(*test))
+        for test in [
+            (2, 4, 64, 96, 16),
+            (1, 2, 32, 48, 8),
+        ]
+    ],
+)
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_varlen(H: int, HV: int, K: int, V: int, R: int):
+    torch.manual_seed(42)
+    B, T = 1, 100
+    bounds = [0, 37, 100]
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+    cu_seqlens = torch.tensor(bounds, dtype=torch.int32, device=device)
+    initial_state = (
+        torch.randn(len(bounds) - 1, HV, K, K, dtype=torch.float32, device=device) * 0.3,
+        torch.randn(len(bounds) - 1, HV, K, V, dtype=torch.float32, device=device) * 0.3,
+    )
+
+    tri, (tri_h, tri_s) = fused_recurrent_gahd(
+        **inputs, cu_seqlens=cu_seqlens, initial_state=initial_state, output_final_state=True,
+    )
+
+    # each segment is an independent recurrence, so the packed call must equal the
+    # concatenation of the per-segment ones
+    ref = torch.zeros_like(tri)
+    for i in range(len(bounds) - 1):
+        s, e = bounds[i], bounds[i + 1]
+        seg = {name: tensor[:, s:e] if name not in ('u_', 'v_') else tensor
+               for name, tensor in inputs.items()}
+        out, (ht_seg, st_seg) = naive_recurrent_gahd(
+            **seg,
+            initial_state=(initial_state[0][i:i + 1], initial_state[1][i:i + 1]),
+            output_final_state=True,
+        )
+        ref[:, s:e] = out
+        assert_close(f'H_T{i}', ht_seg, tri_h[i:i + 1], RATIO)
+        assert_close(f'S_T{i}', st_seg, tri_s[i:i + 1], RATIO)
+    assert_close('o', ref, tri, RATIO)
+
+
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_state_continuation():
+    r"""Splitting a sequence must not change the result: the final states feed the recurrence."""
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R, P = 1, 100, 2, 4, 64, 96, 16, 37
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+
+    ref, (ref_h, ref_s) = naive_recurrent_gahd(**inputs, output_final_state=True)
+    _, (h0, s0) = fused_recurrent_gahd(
+        **{name: tensor[:, :P] if name not in ('u_', 'v_') else tensor
+           for name, tensor in inputs.items()},
+        output_final_state=True,
+    )
+    tri, (tri_h, tri_s) = fused_recurrent_gahd(
+        **{name: tensor[:, P:] if name not in ('u_', 'v_') else tensor
+           for name, tensor in inputs.items()},
+        initial_state=(h0, s0),
+        output_final_state=True,
+    )
+
+    assert_close('o', ref[:, P:], tri, RATIO)
+    assert_close('H_T', ref_h, tri_h, RATIO)
+    assert_close('S_T', ref_s, tri_s, RATIO)
+
+
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_chunk_state_continuation():
+    r"""A chunk pass must hand the same entry states to the recurrence as a recurrent prefix."""
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R, P = 1, 100, 2, 4, 64, 96, 16, 37
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+    prefix = {name: tensor[:, :P] if name not in ('u_', 'v_') else tensor
+              for name, tensor in inputs.items()}
+    suffix = {name: tensor[:, P:] if name not in ('u_', 'v_') else tensor
+              for name, tensor in inputs.items()}
+
+    ref, (ref_h, ref_s) = naive_recurrent_gahd(**inputs, output_final_state=True)
+    with torch.no_grad():
+        _, (h0, s0) = chunk_gahd(**prefix, output_final_state=True, chunk_size=64)
+        tri, (tri_h, tri_s) = fused_recurrent_gahd(
+            **suffix, initial_state=(h0, s0), output_final_state=True,
+        )
+
+    assert_close('o', ref[:, P:], tri, RATIO)
+    assert_close('H_T', ref_h, tri_h, RATIO)
+    assert_close('S_T', ref_s, tri_s, RATIO)
+
+
+@pytest.mark.parametrize(
+    ("use_qk_l2norm_in_kernel", "use_beta_sigmoid_in_kernel"),
+    [
+        pytest.param(True, False, id="l2norm"),
+        pytest.param(False, True, id="beta_sigmoid"),
+        pytest.param(True, True, id="l2norm+beta_sigmoid"),
+    ],
+)
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_kernel_options(use_qk_l2norm_in_kernel: bool, use_beta_sigmoid_in_kernel: bool):
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R = 2, 130, 2, 4, 64, 96, 16
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+    if use_beta_sigmoid_in_kernel:
+        inputs = dict(inputs, bk=torch.randn_like(inputs['bk']), bv=torch.randn_like(inputs['bv']))
+
+    ref_inputs = dict(inputs)
+    if use_beta_sigmoid_in_kernel:
+        ref_inputs['bk'] = ref_inputs['bk'].sigmoid()
+        ref_inputs['bv'] = ref_inputs['bv'].sigmoid()
+    if use_qk_l2norm_in_kernel:
+        ref_inputs['q'] = F.normalize(ref_inputs['q'].float(), dim=-1).to(ref_inputs['q'].dtype)
+        ref_inputs['k'] = F.normalize(ref_inputs['k'].float(), dim=-1).to(ref_inputs['k'].dtype)
+    ref, (ref_h, ref_s) = naive_recurrent_gahd(**ref_inputs, output_final_state=True)
+
+    tri, (tri_h, tri_s) = fused_recurrent_gahd(
+        **inputs,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+    )
+
+    assert_close('o', ref, tri, RATIO)
+    assert_close('H_T', ref_h, tri_h, RATIO)
+    assert_close('S_T', ref_s, tri_s, RATIO)
+
+
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_gate_in_kernel(lower_bound: float | None):
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R = 1, 133, 2, 4, 64, 96, 16
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.float32)
+    inputs['g'] = torch.randn(B, T, HV, K, dtype=torch.float32, device=device)
+    A_log = torch.log(torch.empty(HV, dtype=torch.float32, device=device).uniform_(1.0, 16.0))
+    dt_bias = 0.1 * torch.rand(HV * K, dtype=torch.float32, device=device) - 0.05
+
+    gate = naive_kda_gate if lower_bound is None else naive_kda_lowerbound_gate
+    gate_kwargs = {} if lower_bound is None else {'lower_bound': lower_bound}
+    g_ref = gate(inputs['g'], A_log, dt_bias, **gate_kwargs)
+    ref, (ref_h, ref_s) = naive_recurrent_gahd(**dict(inputs, g=g_ref), output_final_state=True)
+
+    tri, (tri_h, tri_s) = fused_recurrent_gahd(
+        **inputs,
+        output_final_state=True,
+        use_gate_in_kernel=True,
+        lower_bound=lower_bound,
+        A_log=A_log,
+        dt_bias=dt_bias,
+    )
+
+    assert_close('o', ref, tri, RATIO)
+    assert_close('H_T', ref_h, tri_h, RATIO)
+    assert_close('S_T', ref_s, tri_s, RATIO)
+
+
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_no_final_state():
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R = 1, 40, 2, 4, 64, 96, 16
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+
+    ref, _ = naive_recurrent_gahd(**inputs)
+    tri, (ht, st) = fused_recurrent_gahd(**inputs)
+
+    assert ht is None and st is None
+    assert_close('o', ref, tri, RATIO)
+
+
+@pytest.mark.skipif(IS_NPU, reason="GAHD kernels are CUDA-only for now")
+def test_fused_recurrent_no_backward():
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R = 1, 16, 1, 2, 32, 48, 8
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+
+    o, _ = fused_recurrent_gahd(**_leaves(inputs))
+    with pytest.raises(NotImplementedError, match="Use `chunk_gahd` for training"):
+        o.sum().backward()
