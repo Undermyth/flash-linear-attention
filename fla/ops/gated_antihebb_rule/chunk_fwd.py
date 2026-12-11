@@ -131,7 +131,6 @@ def chunk_gahn_fwd(
         alpha=alpha,
         u_=u_,
         v_=v_,
-        chunk_size=chunk_size,
     )
 
     # Loop B: the Hebbian state

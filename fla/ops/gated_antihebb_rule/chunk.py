@@ -10,7 +10,6 @@ import torch
 
 from fla.backends import dispatch
 from fla.modules.norm.l2norm import l2norm_bwd, l2norm_fwd
-from fla.ops.common.gate import fused_beta_sigmoid
 from fla.ops.gated_antihebb_rule.chunk_bwd import chunk_gahn_bwd
 from fla.ops.gated_antihebb_rule.chunk_fwd import chunk_gahn_fwd
 from fla.ops.utils.index import prepare_chunk_indices
@@ -55,10 +54,10 @@ class ChunkGAHNFunction(torch.autograd.Function):
             q, q_rstd = l2norm_fwd(q)
             k, k_rstd = l2norm_fwd(k)
 
+        # The beta sigmoid is *not* applied here: the prep kernels already load the raw
+        # logits into registers and apply `sigmoid` there, so materialising the activated
+        # gates first would cost two extra full-size passes (in fp32, no less).
         bk_raw, bv_raw = bk, bv
-        if use_beta_sigmoid_in_kernel:
-            bk = fused_beta_sigmoid(x=bk_raw, scale=1.0)
-            bv = fused_beta_sigmoid(x=bv_raw, scale=1.0)
 
         if cu_seqlens is not None:
             chunk_indices = prepare_chunk_indices(
@@ -88,7 +87,7 @@ class ChunkGAHNFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             use_gate_in_kernel=use_gate_in_kernel,
-            use_beta_sigmoid_in_kernel=False,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
             lower_bound=lower_bound,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,

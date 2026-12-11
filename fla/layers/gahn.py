@@ -59,6 +59,11 @@ class GatedAntiHebbAttention(nn.Module):
             The index of the layer. Default: ``None``.
         norm_eps (float, Optional):
             The epsilon of the normalization layer. Default: 1e-5.
+        disable_recompute (bool, Optional):
+            Whether the chunk states and the intra-chunk score matrices of the two GLA
+            passes are carried from the forward to the backward pass instead of being
+            recomputed there. Saves ~5% of the layer step time at the cost of
+            ``O(B * T/bt * H * K * (K + V))`` extra activations. Default: ``False``.
     """
 
     def __init__(
@@ -75,6 +80,7 @@ class GatedAntiHebbAttention(nn.Module):
         lower_bound: float | None = None,
         layer_idx: int = None,
         norm_eps: float = 1e-5,
+        disable_recompute: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -89,6 +95,7 @@ class GatedAntiHebbAttention(nn.Module):
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
         self.layer_idx = layer_idx
+        self.disable_recompute = disable_recompute
 
         assert mode in ["chunk", "fused_recurrent"], f"Not supported mode `{mode}`."
 
@@ -275,6 +282,7 @@ class GatedAntiHebbAttention(nn.Module):
             use_beta_sigmoid_in_kernel=True,
             lower_bound=self.lower_bound,
             cu_seqlens=cu_seqlens,
+            disable_recompute=self.disable_recompute,
         )
 
         update_layer_cache(
