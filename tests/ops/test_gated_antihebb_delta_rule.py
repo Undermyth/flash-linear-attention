@@ -101,6 +101,25 @@ def _mask(B, T, HV, V):
     return torch.randn(B, T, HV, V, dtype=torch.float32, device=device)
 
 
+def _saved_bytes(inputs, **impl_kwargs):
+    r"""Bytes the autograd graph keeps alive for one forward and backward pass.
+
+    Both `disable_recompute` modes are numerically identical, so the amount of state the
+    backward pass carries is the only observable effect of the flag.
+    """
+    leaves = {name: tensor.clone().requires_grad_(True) for name, tensor in inputs.items()}
+    total = [0]
+
+    def pack(tensor):
+        total[0] += tensor.numel() * tensor.element_size()
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        o, _ = chunk_gahd(**leaves, chunk_size=64, **impl_kwargs)
+        torch.autograd.grad(o.float().sum(), list(leaves.values()))
+    return total[0]
+
+
 @pytest.mark.parametrize(
     ("B", "T", "H", "HV", "K", "V", "R", "chunk_size", "dtype"),
     [
@@ -299,6 +318,22 @@ def test_chunk_disable_recompute():
     assert_close('o', ref[0], tri[0], RATIO)
     for name in inputs:
         assert_close(f'd{name}', ref_grads[name], tri_grads[name], _ratio(name))
+
+
+@pytest.mark.skipif(IS_NPU, reason="GAHD chunk kernels are CUDA-only for now")
+def test_chunk_recompute_policy():
+    r"""`disable_recompute` decides whether the backward pass carries the chunk state."""
+    torch.manual_seed(42)
+    B, T, H, HV, K, V, R = 2, 130, 2, 4, 64, 96, 16
+    inputs = _inputs(B, T, H, HV, K, V, R, torch.bfloat16)
+
+    recompute = _saved_bytes(inputs)
+    carried = _saved_bytes(inputs, disable_recompute=True)
+    # the two chunk states are the part that dominates at a real head dim; the WY factors
+    # and the GLA score matrix are dropped along with them
+    NT = (T + 63) // 64
+    states = B * NT * HV * K * (K + V) * inputs['k'].element_size()
+    assert carried - recompute >= states, f'{carried - recompute} < {states}'
 
 
 @pytest.mark.skipif(IS_NPU, reason="GAHD chunk kernels are CUDA-only for now")

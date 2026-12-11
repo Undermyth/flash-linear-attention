@@ -341,8 +341,10 @@ def gahd_prep_bwd(
     BK = min(triton.next_power_of_2(K), 128)
     BV = min(triton.next_power_of_2(V), 128)
 
-    dq = torch.zeros(B, T, H, K, dtype=torch.float, device=dq_hat.device)
-    dk = torch.zeros(B, T, H, K, dtype=torch.float, device=k.device)
+    # both are fully overwritten by the kernel below; zero-filling them first was a full
+    # extra fp32 pass over `[B, T, H, K]`
+    dq = torch.empty(B, T, H, K, dtype=torch.float, device=dq_hat.device)
+    dk = torch.empty(B, T, H, K, dtype=torch.float, device=k.device)
     dbk = torch.empty(B, T, HV, K, dtype=torch.float, device=bk.device)
     dv = torch.empty(B, T, HV, V, dtype=v.dtype, device=v.device)
     dbv = torch.empty(B, T, HV, V, dtype=torch.float, device=bv.device)

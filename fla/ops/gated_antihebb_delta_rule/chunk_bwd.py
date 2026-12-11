@@ -318,7 +318,6 @@ def chunk_gahd_bwd(
         u_=u_,
         v_=v_,
         dq_tilde=dq_tilde,
-        chunk_size=chunk_size,
     )
 
     # loop A: the anti-Hebbian state, read by the raw query

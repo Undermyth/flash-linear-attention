@@ -17,17 +17,35 @@ through a low-rank GELU bottleneck:
 The GELU is the exact ``erf`` form, matching the default of ``torch.nn.functional.gelu``.
 Only the residual ``d`` is kept for the backward pass: ``V d_t`` is cheap to recompute,
 while ``\hat{q}_t`` and ``\tilde{q}_t`` are large.
+
+The token tile ``BT`` of these kernels is *not* tied to the chunk size of the surrounding
+state loops: every token is processed on its own, and the only cross-dimension reductions
+(``V d`` and ``U a``) live on the ``R``-sized axis. ``BT`` therefore only sets the register
+footprint of a program -- it holds a handful of ``[BT, K]`` fp32 tiles at once -- so the
+right value is a property of the GPU, not of the algorithm, and it is autotuned. Note that
+a *small* ``BT`` wins by a lot: at ``BT == chunk_size == 64`` and ``K == 128`` the live
+tensors of one program alone add up to ~200 KB, which nearly fills a 256 KB register file
+and leaves a single program resident per SM.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-from fla.utils import input_guard
+from fla.ops.utils.cache import fla_cache_autotune
+from fla.utils import autotune_cache_kwargs, input_guard
 
 # Triton kernels can only read module-level globals declared as `tl.constexpr`.
 _INV_SQRT_2 = tl.constexpr(0.7071067811865476)
 _INV_SQRT_2PI = tl.constexpr(0.3989422804014327)
+
+# The tile is a pure hardware knob, so it is autotuned over the register footprint of a
+# program. 64 is included to keep the tuned value meaningful on very small `K`.
+_MODULATION_CONFIGS = [
+    triton.Config({'BT': BT}, num_warps=num_warps)
+    for BT in [16, 32, 64]
+    for num_warps in [2, 4, 8]
+]
 
 
 @triton.jit
@@ -40,6 +58,11 @@ def gelu_grad(x):
     return 0.5 * (1.0 + tl.erf(x * _INV_SQRT_2)) + x * tl.exp(-0.5 * x * x) * _INV_SQRT_2PI
 
 
+@fla_cache_autotune(
+    configs=_MODULATION_CONFIGS,
+    key=['K', 'R'],
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T'])
 def gahd_modulation_fwd_kernel(
     q_hat,
@@ -118,6 +141,15 @@ def gahd_modulation_fwd_kernel(
         tl.store(p_q_tilde, b_q_tilde.to(p_q_tilde.dtype.element_ty), mask=m)
 
 
+@fla_cache_autotune(
+    configs=_MODULATION_CONFIGS,
+    key=['K', 'R'],
+    # `dU_`/`dV_` are the only stateful outputs (fp32 atomics accumulated over all
+    # programs). Autotuning replays the kernel, so the accumulators must be zeroed
+    # before every replay -- this also covers the final run that produces the result.
+    reset_to_zero=['dU_', 'dV_'],
+    **autotune_cache_kwargs,
+)
 @triton.jit(do_not_specialize=['T'])
 def gahd_modulation_bwd_kernel(
     q_hat,
@@ -252,19 +284,16 @@ def gahd_modulation_fwd(
     alpha: torch.Tensor,
     u_: torch.Tensor,
     v_: torch.Tensor,
-    chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, HV, K = q_hat.shape
     R = v_.shape[1]
-    BT = chunk_size
     BK = min(triton.next_power_of_2(K), 128)
     BR = max(triton.next_power_of_2(R), 16)
-    NT = triton.cdiv(T, BT)
 
     d = torch.empty_like(q_hat)
     q_tilde = torch.empty_like(q_hat)
 
-    gahd_modulation_fwd_kernel[(NT, B * HV)](
+    gahd_modulation_fwd_kernel[lambda meta: (triton.cdiv(T, meta['BT']), B * HV)](
         q_hat=q_hat,
         o_A=o_A,
         lamb=lamb,
@@ -277,7 +306,6 @@ def gahd_modulation_fwd(
         HV=HV,
         K=K,
         R=R,
-        BT=BT,
         BK=BK,
         BR=BR,
     )
@@ -293,23 +321,23 @@ def gahd_modulation_bwd(
     u_: torch.Tensor,
     v_: torch.Tensor,
     dq_tilde: torch.Tensor,
-    chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B, T, HV, K = q_hat.shape
     R = v_.shape[1]
-    BT = chunk_size
     BK = min(triton.next_power_of_2(K), 128)
     BR = max(triton.next_power_of_2(R), 16)
-    NT = triton.cdiv(T, BT)
 
+    # `do_A` is narrowed to the state-loop dtype by the caller and `dlamb` to the dtype of
+    # `lamb`, so there is nothing to gain from materialising them in fp32 (that used to
+    # cost two extra fp32 round trips over `[B, T, HV, K]`).
     dq_hat = torch.empty(B, T, HV, K, dtype=torch.float, device=q_hat.device)
-    do_A = torch.empty(B, T, HV, K, dtype=torch.float, device=q_hat.device)
-    dlamb = torch.empty(B, T, HV, K, dtype=torch.float, device=q_hat.device)
+    do_A = torch.empty(B, T, HV, K, dtype=q_hat.dtype, device=q_hat.device)
+    dlamb = torch.empty(B, T, HV, K, dtype=lamb.dtype, device=q_hat.device)
     dalpha = torch.empty(B, T, HV, dtype=torch.float, device=q_hat.device)
     dU_ = torch.zeros_like(u_, dtype=torch.float)
     dV_ = torch.zeros_like(v_, dtype=torch.float)
 
-    gahd_modulation_bwd_kernel[(NT, B * HV)](
+    gahd_modulation_bwd_kernel[lambda meta: (triton.cdiv(T, meta['BT']), B * HV)](
         q_hat=q_hat,
         d=d,
         lamb=lamb,
@@ -327,7 +355,6 @@ def gahd_modulation_bwd(
         HV=HV,
         K=K,
         R=R,
-        BT=BT,
         BK=BK,
         BR=BR,
     )

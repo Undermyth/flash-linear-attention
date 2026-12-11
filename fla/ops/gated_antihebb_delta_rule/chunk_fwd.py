@@ -56,6 +56,7 @@ def chunk_gahd_fwd(
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     disable_recompute: bool = False,
+    return_intermediate_states: bool = False,
 ):
     B, T, H, K = q.shape
     HV = v.shape[2]
@@ -140,7 +141,6 @@ def chunk_gahd_fwd(
         alpha=alpha,
         u_=u_,
         v_=v_,
-        chunk_size=chunk_size,
     )
 
     # loop B: the delta-rule state writes `k_tilde` with a unit weight, so the KDA
@@ -156,7 +156,7 @@ def chunk_gahd_fwd(
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
-        disable_recompute=True,
+        disable_recompute=disable_recompute,
     )
     h_S, v_new, ht_S = chunk_gated_delta_rule_fwd_h(
         k=kg,
@@ -183,9 +183,16 @@ def chunk_gahd_fwd(
         chunk_indices=chunk_indices,
     )
 
-    if disable_recompute:
-        # the chunk states and the intra-chunk factors are recomputed in backward
-        h_H, h_S, A_H = None, None, None
+    if disable_recompute is False:
+        # the chunk states, the GLA score matrix and the WY factors are recomputed in the
+        # backward pass, except the per-chunk states returned to the caller
+        A_H = None
+        if not return_intermediate_states:
+            h_H, h_S = None, None
+        # `A_S` and `Akk` are kept: they are the delta-rule score matrix and its solved WY
+        # matrix, which the KDA implementation keeps for its own backward pass, and
+        # rebuilding them would redo the triangular solve. `w`/`u`/`kg` are cheap to
+        # rebuild from `Akk` instead.
         w, u, qg, kg = None, None, None, None
         if use_gate_in_kernel:
             g_cumsum = None

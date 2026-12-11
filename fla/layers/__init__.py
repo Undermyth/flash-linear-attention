@@ -14,6 +14,7 @@ from .cyfa import CyclicFlowAttention
 from .delta_net import DeltaNet
 from .deltaformer import DeltaFormerAttention
 from .forgetting_attn import ForgettingAttention
+from .gahd import GatedAntiHebbDeltaAttention
 from .gahn import GatedAntiHebbAttention
 from .gated_deltanet import GatedDeltaNet
 from .gated_deltaproduct import GatedDeltaProduct
