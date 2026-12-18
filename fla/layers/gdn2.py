@@ -95,6 +95,8 @@ class GatedDeltaNet2(nn.Module):
         mode: str = "chunk",
         use_short_conv: bool = True,
         allow_neg_eigval: bool = False,
+        safe_gate: bool = False,
+        lower_bound: float | None = None,
         conv_size: int = 4,
         conv_bias: bool = False,
         layer_idx: int | None = None,
@@ -121,6 +123,9 @@ class GatedDeltaNet2(nn.Module):
         self.key_dim = int(self.num_heads * self.head_k_dim)
         self.value_dim = int(self.num_v_heads * self.head_v_dim)
         self.layer_idx = layer_idx
+
+        self.safe_gate = safe_gate
+        self.lower_bound = lower_bound
 
         if not math.isclose(self.num_v_heads * self.head_dim * expand_v, self.value_dim, rel_tol=1e-5):
             raise ValueError(
@@ -294,6 +299,8 @@ class GatedDeltaNet2(nn.Module):
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=cu_seqlens,
+                safe_gate=self.safe_gate,
+                lower_bound=self.lower_bound
             )
         elif mode == "fused_recurrent":
             o, recurrent_state = fused_recurrent_gdn2(
@@ -307,6 +314,7 @@ class GatedDeltaNet2(nn.Module):
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=cu_seqlens,
+                lower_bound=self.lower_bound
             )
         else:
             raise NotImplementedError(f"Unsupported mode `{mode}`.")
