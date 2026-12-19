@@ -75,6 +75,15 @@ class GatedDeltaNet2(nn.Module):
             Allow negative eigenvalues. Default: `False`. If set to `True`, the erase gate `b` will be multiplied by 2.
             See reference:
             `Unlocking State-Tracking in Linear RNNs Through Negative Eigenvalues <https://arxiv.org/abs/2411.12537>`_
+        safe_gate (bool, Optional):
+            Whether the kernel can assume the gate values (in log space) are in ``[lower_bound, 0)``
+            and use the M=16 TensorCore acceleration. Requires ``lower_bound`` to be set and
+            switches the gate activation to ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))``
+            (computed in-kernel), as in the KDA layer. Default: ``False``.
+        lower_bound (float, Optional):
+            Lower bound for the forget gate in log space. When set, the gate output is
+            bounded to ``[lower_bound, 0)`` via the sigmoid activation above; must lie in
+            ``[-5, 0)`` when combined with ``safe_gate=True``. Default: ``None``.
         conv_size (int, Optional):
             The kernel size of the short convolution, only used when `use_short_conv` is `True`. Default: 4.
         conv_bias (bool, Optional):
@@ -126,6 +135,10 @@ class GatedDeltaNet2(nn.Module):
 
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
+        if safe_gate and (lower_bound is None or not (-5 <= lower_bound < 0)):
+            raise ValueError(
+                f"`lower_bound` must lie in [-5, 0) when `safe_gate=True`, got {lower_bound}."
+            )
 
         if not math.isclose(self.num_v_heads * self.head_dim * expand_v, self.value_dim, rel_tol=1e-5):
             raise ValueError(
@@ -185,7 +198,12 @@ class GatedDeltaNet2(nn.Module):
         self.w_proj = nn.Linear(hidden_size, self.value_dim, bias=False)
 
         # Per-QK-head decay rate (A_log) and per-channel softplus bias (dt_bias).
-        self.A_log = nn.Parameter(torch.log(torch.empty(self.num_heads, dtype=torch.float32).uniform_(1, 16)))
+        # With `safe_gate` the bounded sigmoid activation saturates for large
+        # exp(A_log), so A_log is initialized to 0 (exp(A_log) = 1), as in KDA.
+        if safe_gate:
+            self.A_log = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
+        else:
+            self.A_log = nn.Parameter(torch.log(torch.empty(self.num_heads, dtype=torch.float32).uniform_(1, 16)))
         self.A_log._no_weight_decay = True
         dt = torch.exp(
             torch.rand(self.key_dim, dtype=torch.float32) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)
@@ -258,12 +276,17 @@ class GatedDeltaNet2(nn.Module):
             k = F.silu(self.k_proj(hidden_states))
             v = F.silu(self.v_proj(hidden_states))
 
-        # Channel-wise log-decay. Computed in fp32 for stable cumsums downstream.
-        # We split into per-head shape *first* and multiply A_log via broadcast on the
-        # head axis, rather than `repeat_interleave(head_k_dim)` then `rearrange` —
-        # which produces an intermediate flat `key_dim` tensor only to immediately
-        # reshape it back.
-        g = F.softplus(self.f_proj(hidden_states).float() + self.dt_bias)
+        # Raw pre-activation for the channel-wise log-decay. The activation
+        # (-exp(A_log) * softplus(g + dt_bias), or the bounded
+        # lower_bound * sigmoid(exp(A_log) * (g + dt_bias)) when `lower_bound` is set)
+        # is applied inside the kernel via `use_gate_in_kernel=True` below, as in the
+        # KDA layer. This matters for `safe_gate=True`: the safe-gate intra kernel
+        # assumes per-token gates in `[lower_bound, 0)` and anchors its exp2 factors
+        # at a fixed shift, so feeding it unbounded precomputed softplus gates
+        # overflows exp2 -> inf and yields NaN via inf * 0 in the intra dot products
+        # once the cumulative drop within a 16-token sub-chunk exceeds ~104 nats.
+        # `lower_bound` alone (without in-kernel activation) bounds nothing.
+        g = self.f_proj(hidden_states)
         # GDN-2 channel-wise gates, both squashed to [0, 1].
         b = self.b_proj(hidden_states).sigmoid()
         w = self.w_proj(hidden_states).sigmoid()
@@ -273,15 +296,22 @@ class GatedDeltaNet2(nn.Module):
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_v_dim)
         b = rearrange(b, "... (h d) -> ... h d", d=self.head_k_dim)
         w = rearrange(w, "... (h d) -> ... h d", d=self.head_v_dim)
-        # Apply per-head A_log decay rate via broadcast on the (H, K) tail.
-        g = -self.A_log.float().exp().unsqueeze(-1) * g
-
         # Grouped value attention: broadcast QK-side tensors across value-head groups.
         if self.num_v_heads > self.num_heads:
             q, k, g, b = (
                 repeat(x, "... h d -> ... (h g) d", g=self.num_v_heads // self.num_heads)
                 for x in (q, k, g, b)
             )
+
+        # The in-kernel gate indexes A_log/dt_bias by value head; expand the QK-head
+        # parameters to HV to match the (possibly broadcast) gate tensor above.
+        if self.num_v_heads > self.num_heads:
+            _rep = self.num_v_heads // self.num_heads
+            gate_A_log = self.A_log.repeat_interleave(_rep)
+            gate_dt_bias = self.dt_bias.view(self.num_heads, self.head_k_dim).repeat_interleave(_rep, dim=0).reshape(-1)
+        else:
+            gate_A_log = self.A_log
+            gate_dt_bias = self.dt_bias
 
         if self.allow_neg_eigval:
             b = b * 2.0
@@ -298,6 +328,9 @@ class GatedDeltaNet2(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                A_log=gate_A_log,
+                dt_bias=gate_dt_bias,
                 cu_seqlens=cu_seqlens,
                 safe_gate=self.safe_gate,
                 lower_bound=self.lower_bound
@@ -313,6 +346,9 @@ class GatedDeltaNet2(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
                 use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                A_log=gate_A_log,
+                dt_bias=gate_dt_bias,
                 cu_seqlens=cu_seqlens,
                 lower_bound=self.lower_bound
             )
