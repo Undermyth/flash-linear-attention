@@ -1201,3 +1201,337 @@ def test_fused_recurrent_validation():
     with pytest.raises(ValueError, match=r'batch size is expected to be 1'):
         bad_b = _make_inputs(2, T, H, HV, K, V, R, dtype=torch.float32, device=device)
         fused_recurrent_simple_gahd(**bad_b, cu_seqlens=cu_seqlens)
+
+
+def _make_linear_inputs(B: int, T: int, H: int, HV: int, K: int, V: int, dtype: torch.dtype, device: str = 'cpu'):
+    def gen(*shape):
+        return torch.randn(*shape, dtype=dtype, device=device)
+
+    return dict(
+        q=F.normalize(gen(B, T, H, K).float(), dim=-1).to(dtype),
+        k=F.normalize(gen(B, T, H, K).float(), dim=-1).to(dtype),
+        v=gen(B, T, HV, V) * 0.5,
+        g_h=F.logsigmoid(gen(B, T, HV, K)),
+        g_s=F.logsigmoid(gen(B, T, HV, K)),
+        beta_h=torch.sigmoid(gen(B, T, HV)),
+        beta_s=torch.sigmoid(gen(B, T, HV)),
+        alpha=torch.sigmoid(gen(B, T, HV)),
+    )
+
+
+def _literal_linear_matrix_form(
+    q,
+    k,
+    v,
+    g_h,
+    g_s,
+    beta_h,
+    beta_s,
+    alpha,
+    scale=None,
+    initial_state=None,
+    output_final_state=False,
+):
+    dtype = v.dtype
+    B, T, H, K = q.shape
+    HV, V = v.shape[2], v.shape[-1]
+    G = HV // H
+    if scale is None:
+        scale = K ** -0.5
+
+    q, k, v, g_h, g_s, beta_h, beta_s, alpha = map(
+        lambda x: x.to(torch.float),
+        (q, k, v, g_h, g_s, beta_h, beta_s, alpha),
+    )
+    q_hat = q.repeat_interleave(G, dim=2) * scale
+    k = k.repeat_interleave(G, dim=2)
+
+    H_mat = k.new_zeros(B, HV, K, K)
+    S_mat = k.new_zeros(B, HV, V, K)
+    if initial_state is not None:
+        H0, S0 = initial_state
+        H_mat = H_mat + H0.to(torch.float)
+        S_mat = S_mat + S0.to(torch.float)
+
+    eye_k = torch.eye(K, dtype=torch.float, device=q.device)
+    o = torch.zeros_like(v)
+    for t in range(T):
+        qt, kt, vt = q_hat[:, t], k[:, t], v[:, t]
+        diag_h = torch.diag_embed(g_h[:, t].exp())
+        diag_s = torch.diag_embed(g_s[:, t].exp())
+        bh = beta_h[:, t][..., None, None]
+        bs = beta_s[:, t][..., None, None]
+
+        H_mat = H_mat @ diag_h + bh * torch.matmul(kt.unsqueeze(-1), kt.unsqueeze(-2))
+        Hq = torch.matmul(H_mat, qt.unsqueeze(-1)).squeeze(-1)
+        q_tilde = qt - (1.0 - alpha[:, t][..., None]) * Hq
+
+        kk = torch.matmul(kt.unsqueeze(-1), kt.unsqueeze(-2))
+        vk = torch.matmul(vt.unsqueeze(-1), kt.unsqueeze(-2))
+        S_mat = S_mat @ diag_s @ (eye_k - bs * kk) + bs * vk
+        o[:, t] = torch.matmul(S_mat, q_tilde.unsqueeze(-1)).squeeze(-1)
+
+    if not output_final_state:
+        H_mat, S_mat = None, None
+    return o.to(dtype), (H_mat, S_mat)
+
+
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HV', 'K', 'V'),
+    [
+        (2, 12, 2, 4, 8, 12),
+        (1, 7, 1, 1, 16, 8),
+    ],
+)
+def test_linear_matches_literal_matrix_form_and_grads(B: int, T: int, H: int, HV: int, K: int, V: int):
+    torch.manual_seed(0)
+    inputs = _make_linear_inputs(B, T, H, HV, K, V, dtype=torch.float32)
+    h0 = torch.randn(B, HV, K, K, dtype=torch.float32) * 0.2
+    s0 = torch.randn(B, HV, V, K, dtype=torch.float32) * 0.2
+    loss_mask = torch.randn(B, T, HV, V, dtype=torch.float32)
+
+    def run(fn):
+        leaves = {name: t.clone().requires_grad_(True) for name, t in inputs.items()}
+        h0_l = h0.clone().requires_grad_(True)
+        s0_l = s0.clone().requires_grad_(True)
+        o, (ht, st) = fn(**leaves, initial_state=(h0_l, s0_l), output_final_state=True)
+        loss = (o * loss_mask).sum() + 0.1 * ht.sum() + 0.1 * st.sum()
+        flat_leaves = [*leaves.values(), h0_l, s0_l]
+        flat_names = [*leaves.keys(), 'h0', 's0']
+        grads = dict(zip(flat_names, torch.autograd.grad(loss, flat_leaves)))
+        return o, ht, st, grads
+
+    ref_o, ref_ht, ref_st, ref_grads = run(_literal_linear_matrix_form)
+    got_o, got_ht, got_st, got_grads = run(
+        lambda **kw: naive_recurrent_simple_gahd(**kw, state_v_first=True, use_modulation=False)
+    )
+
+    torch.testing.assert_close(got_o, ref_o, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_ht, ref_ht, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_st, ref_st, atol=1e-5, rtol=1e-5)
+    for name in ref_grads:
+        torch.testing.assert_close(got_grads[name], ref_grads[name], atol=1e-5, rtol=1e-5, msg=name)
+
+
+@CUDA_ONLY
+@pytest.mark.parametrize(
+    ('B', 'T', 'H', 'HV', 'K', 'V', 'dtype', 'state_v_first', 'disable_recompute'),
+    [
+        (2, 100, 2, 2, 64, 64, torch.bfloat16, False, False),
+        (2, 100, 2, 4, 64, 96, torch.float16, True, False),
+        (1, 130, 1, 2, 128, 128, torch.bfloat16, False, True),
+    ],
+)
+def test_chunk_linear_matches_naive(
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    dtype: torch.dtype,
+    state_v_first: bool,
+    disable_recompute: bool,
+):
+    torch.manual_seed(42)
+    inputs = _make_linear_inputs(B, T, H, HV, K, V, dtype=dtype, device=device)
+    s0_shape = (B, HV, V, K) if state_v_first else (B, HV, K, V)
+    inputs['initial_state'] = (
+        torch.randn(B, HV, K, K, dtype=torch.float32, device=device) * 0.1,
+        torch.randn(*s0_shape, dtype=torch.float32, device=device) * 0.1,
+    )
+    mask = _mask(B, T, HV, V)
+    ref, ref_grads = _grads(
+        inputs,
+        naive_recurrent_simple_gahd,
+        mask,
+        output_final_state=True,
+        state_v_first=state_v_first,
+        use_modulation=False,
+    )
+    tri, tri_grads = _grads(
+        inputs,
+        chunk_simple_gahd,
+        mask,
+        output_final_state=True,
+        state_v_first=state_v_first,
+        disable_recompute=disable_recompute,
+        use_modulation=False,
+    )
+
+    assert_close('o', ref[0], tri[0], RATIO)
+    assert_close('H_T', ref[1][0], tri[1][0], RATIO)
+    assert_close('S_T', ref[1][1], tri[1][1], RATIO)
+    for name in ref_grads:
+        assert_close(f'd{name}', ref_grads[name], tri_grads[name], _ratio(name))
+
+
+@CUDA_ONLY
+@pytest.mark.parametrize('safe_gate', [False, True])
+def test_chunk_linear_fused_flags_matches_naive(safe_gate: bool):
+    torch.manual_seed(42)
+    B, T, H, HV, K, V = 2, 100, 2, 4, 64, 96
+    inputs = _make_linear_inputs(B, T, H, HV, K, V, dtype=torch.bfloat16, device=device)
+    inputs['q'] = torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)
+    inputs['k'] = torch.randn(B, T, H, K, dtype=torch.bfloat16, device=device)
+    inputs['g_h'] = torch.randn(B, T, HV, K, dtype=torch.float32, device=device)
+    inputs['g_s'] = torch.randn(B, T, HV, K, dtype=torch.float32, device=device)
+    inputs['beta_h'] = torch.randn(B, T, HV, dtype=torch.float32, device=device)
+    inputs['beta_s'] = torch.randn(B, T, HV, dtype=torch.float32, device=device)
+
+    A_log_h = (torch.zeros(HV) if safe_gate else torch.log(torch.empty(HV).uniform_(1.0, 16.0))).to(device)
+    dt_bias_h = (0.1 * torch.rand(HV * K, device=device) - 0.05).float()
+    A_log_s = (torch.zeros(HV) if safe_gate else torch.log(torch.empty(HV).uniform_(1.0, 16.0))).to(device)
+    dt_bias_s = (0.1 * torch.rand(HV * K, device=device) - 0.05).float()
+    lower_bound = -5.0 if safe_gate else None
+
+    gate_fn = naive_kda_lowerbound_gate if safe_gate else naive_kda_gate
+    gate_kw = {'lower_bound': lower_bound} if safe_gate else {}
+
+    def ref_impl(q, k, v, g_h, g_s, beta_h, beta_s, alpha, A_log_h, dt_bias_h, A_log_s, dt_bias_s):
+        return naive_recurrent_simple_gahd(
+            q=F.normalize(q.float(), dim=-1, eps=1e-6).to(q.dtype),
+            k=F.normalize(k.float(), dim=-1, eps=1e-6).to(k.dtype),
+            v=v,
+            g_h=gate_fn(g_h, A_log_h, dt_bias_h, **gate_kw),
+            g_s=gate_fn(g_s, A_log_s, dt_bias_s, **gate_kw),
+            beta_h=torch.sigmoid(beta_h),
+            beta_s=torch.sigmoid(beta_s),
+            alpha=alpha,
+            output_final_state=True,
+            use_modulation=False,
+        )
+
+    full_inputs = dict(inputs, A_log_h=A_log_h, dt_bias_h=dt_bias_h, A_log_s=A_log_s, dt_bias_s=dt_bias_s)
+    mask = _mask(B, T, HV, V)
+    ref, ref_grads = _grads(full_inputs, ref_impl, mask)
+    tri, tri_grads = _grads(
+        full_inputs,
+        chunk_simple_gahd,
+        mask,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
+        use_modulation=False,
+    )
+
+    assert_close('o', ref[0], tri[0], RATIO)
+    assert_close('H_T', ref[1][0], tri[1][0], RATIO)
+    assert_close('S_T', ref[1][1], tri[1][1], RATIO)
+    for name in ref_grads:
+        tol = GATE_RATIO if name in ('A_log_h', 'dt_bias_h', 'A_log_s', 'dt_bias_s') else _ratio(name)
+        assert_close(f'd{name}', ref_grads[name], tri_grads[name], tol)
+
+
+@CUDA_ONLY
+def test_chunk_linear_varlen_matches_naive():
+    torch.manual_seed(42)
+    cu_seqlens = torch.tensor([0, 35, 99, 130], dtype=torch.int32, device=device)
+    B, T, H, HV, K, V = 1, int(cu_seqlens[-1]), 2, 4, 64, 96
+    inputs = _make_linear_inputs(B, T, H, HV, K, V, dtype=torch.bfloat16, device=device)
+    mask = _mask(B, T, HV, V)
+
+    def ref_impl(**leaves):
+        outs, hts, sts = [], [], []
+        for i in range(len(cu_seqlens) - 1):
+            bos, eos = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+            seg = {name: t[:, bos:eos] for name, t in leaves.items()}
+            o_i, (ht_i, st_i) = naive_recurrent_simple_gahd(**seg, output_final_state=True, use_modulation=False)
+            outs.append(o_i)
+            hts.append(ht_i)
+            sts.append(st_i)
+        return torch.cat(outs, dim=1), (torch.cat(hts, dim=0), torch.cat(sts, dim=0))
+
+    ref, ref_grads = _grads(inputs, ref_impl, mask)
+    tri, tri_grads = _grads(
+        inputs,
+        chunk_simple_gahd,
+        mask,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        use_modulation=False,
+    )
+
+    assert_close('o', ref[0], tri[0], RATIO)
+    assert_close('H_T', ref[1][0], tri[1][0], RATIO)
+    assert_close('S_T', ref[1][1], tri[1][1], RATIO)
+    for name in ref_grads:
+        assert_close(f'd{name}', ref_grads[name], tri_grads[name], _ratio(name))
+
+
+@CUDA_ONLY
+@pytest.mark.parametrize('state_v_first', [False, True])
+def test_fused_recurrent_linear_prefill_decode_and_varlen(state_v_first: bool):
+    torch.manual_seed(42)
+    B, T, prefill, H, HV, K, V = 2, 96, 70, 2, 4, 64, 96
+    inputs = _make_linear_inputs(B, T, H, HV, K, V, dtype=torch.bfloat16, device=device)
+
+    ref, (ref_h, ref_s) = naive_recurrent_simple_gahd(
+        **inputs, output_final_state=True, state_v_first=state_v_first, use_modulation=False,
+    )
+    tri_full, (tri_h, tri_s) = fused_recurrent_simple_gahd(
+        **inputs, output_final_state=True, state_v_first=state_v_first, use_modulation=False,
+    )
+    assert_close('o_full', ref, tri_full, RATIO)
+    assert_close('H_full', ref_h, tri_h, RATIO)
+    assert_close('S_full', ref_s, tri_s, RATIO)
+
+    with torch.no_grad():
+        pre_inputs = {name: t[:, :prefill] for name, t in inputs.items()}
+        dec_inputs = {name: t[:, prefill:] for name, t in inputs.items()}
+        o_pre, (h0, s0) = chunk_simple_gahd(
+            **pre_inputs, output_final_state=True, state_v_first=state_v_first, use_modulation=False,
+        )
+        o_dec, (ht, st) = fused_recurrent_simple_gahd(
+            **dec_inputs,
+            initial_state=(h0, s0),
+            output_final_state=True,
+            state_v_first=state_v_first,
+            use_modulation=False,
+        )
+    assert_close('o_chain', ref, torch.cat([o_pre, o_dec], dim=1), RATIO)
+    assert_close('H_chain', ref_h, ht, RATIO)
+    assert_close('S_chain', ref_s, st, RATIO)
+
+    cu_seqlens = torch.tensor([0, 25, 64], dtype=torch.int32, device=device)
+    v_inputs = _make_linear_inputs(1, int(cu_seqlens[-1]), H, HV, K, V, dtype=torch.bfloat16, device=device)
+    v_tri, (v_h, v_s) = fused_recurrent_simple_gahd(
+        **v_inputs,
+        output_final_state=True,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        use_modulation=False,
+    )
+    ref_outs, ref_hs, ref_ss = [], [], []
+    for i in range(len(cu_seqlens) - 1):
+        bos, eos = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+        seg = {name: t[:, bos:eos] for name, t in v_inputs.items()}
+        o_i, (h_i, s_i) = naive_recurrent_simple_gahd(
+            **seg, output_final_state=True, state_v_first=state_v_first, use_modulation=False,
+        )
+        ref_outs.append(o_i)
+        ref_hs.append(h_i)
+        ref_ss.append(s_i)
+    assert_close('o_varlen', torch.cat(ref_outs, dim=1), v_tri, RATIO)
+    assert_close('H_varlen', torch.cat(ref_hs, dim=0), v_h, RATIO)
+    assert_close('S_varlen', torch.cat(ref_ss, dim=0), v_s, RATIO)
+
+
+@CUDA_ONLY
+def test_modulation_argument_validation():
+    B, T, H, HV, K, V, R = 1, 16, 1, 2, 32, 32, 8
+    inputs = _make_inputs(B, T, H, HV, K, V, R, dtype=torch.float32, device=device)
+    linear_inputs = _make_linear_inputs(B, T, H, HV, K, V, dtype=torch.float32, device=device)
+
+    for fn in (naive_recurrent_simple_gahd, chunk_simple_gahd, fused_recurrent_simple_gahd):
+        with pytest.raises(AssertionError, match=r'alpha must have shape'):
+            fn(**{k: v for k, v in linear_inputs.items() if k != 'alpha'}, use_modulation=False)
+        with pytest.raises(AssertionError, match=r'lamb must have shape'):
+            fn(**{k: v for k, v in inputs.items() if k != 'lamb'}, use_modulation=True)
+        with pytest.raises(AssertionError, match=r'u_ and v_ must be provided'):
+            fn(**{k: v for k, v in inputs.items() if k != 'u_'}, use_modulation=True)
+        with pytest.raises(AssertionError, match=r'u_ and v_ must be provided'):
+            fn(**{k: v for k, v in inputs.items() if k != 'v_'}, use_modulation=True)

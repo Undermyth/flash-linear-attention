@@ -27,7 +27,7 @@ from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv, chunk_kda_bwd_wy_dqkg_fused
 from fla.ops.kda.chunk_intra import chunk_kda_bwd_intra
 from fla.ops.kda.gate import kda_gate_bwd, kda_gate_chunk_cumsum
 from fla.ops.kda.wy_fast import recompute_w_u_fwd as recompute_w_u_fwd_kda
-from fla.ops.simple_gahd.chunk_modulation import simple_gahd_modulation_bwd
+from fla.ops.simple_gahd.chunk_modulation import simple_gahd_linear_modulation_bwd, simple_gahd_modulation_bwd
 from fla.ops.simple_gahd.gate import simple_gahd_prep_bwd
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
@@ -149,10 +149,10 @@ def chunk_simple_gahd_bwd(
     g_s_cumsum: torch.Tensor | None,
     beta_h: torch.Tensor,
     beta_s: torch.Tensor,
-    lamb: torch.Tensor,
+    lamb: torch.Tensor | None,
     alpha: torch.Tensor,
-    u_: torch.Tensor,
-    v_: torch.Tensor,
+    u_: torch.Tensor | None,
+    v_: torch.Tensor | None,
     q_hat: torch.Tensor,
     k_hv: torch.Tensor,
     v_h: torch.Tensor,
@@ -184,6 +184,7 @@ def chunk_simple_gahd_bwd(
     dt_bias_h: torch.Tensor | None = None,
     A_log_s: torch.Tensor | None = None,
     dt_bias_s: torch.Tensor | None = None,
+    use_modulation: bool = True,
 ):
     if g_h_cumsum is None:
         if use_gate_in_kernel:
@@ -325,15 +326,24 @@ def chunk_simple_gahd_bwd(
     )
 
     # query modulation backward
-    dq_hat, do_A, dlamb, dalpha, dU_, dV_ = simple_gahd_modulation_bwd(
-        q_hat=q_hat,
-        d=d,
-        lamb=lamb,
-        alpha=alpha,
-        u_=u_,
-        v_=v_,
-        dq_tilde=dq_tilde,
-    )
+    if use_modulation:
+        dq_hat, do_A, dlamb, dalpha, dU_, dV_ = simple_gahd_modulation_bwd(
+            q_hat=q_hat,
+            d=d,
+            lamb=lamb,
+            alpha=alpha,
+            u_=u_,
+            v_=v_,
+            dq_tilde=dq_tilde,
+        )
+    else:
+        do_A, dalpha = simple_gahd_linear_modulation_bwd(
+            o_A=d,
+            alpha=alpha,
+            dq_tilde=dq_tilde,
+        )
+        dq_hat = dq_tilde
+        dlamb, dU_, dV_ = None, None, None
 
     # stage 1: anti-Hebbian state backward (GLA chain; dg_H is already in token space)
     dq_A, dk_H, dv_H, dg_H, dh0 = chunk_simple_gahd_bwd_gla(

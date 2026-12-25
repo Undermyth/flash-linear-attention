@@ -20,7 +20,7 @@ from fla.ops.common.chunk_h import chunk_fwd_h
 from fla.ops.gla.chunk import chunk_gla_fwd_intra_gk, chunk_gla_fwd_o_gk
 from fla.ops.kda.chunk_intra import chunk_kda_fwd_intra
 from fla.ops.kda.gate import kda_gate_chunk_cumsum
-from fla.ops.simple_gahd.chunk_modulation import simple_gahd_modulation_fwd
+from fla.ops.simple_gahd.chunk_modulation import simple_gahd_linear_modulation_fwd, simple_gahd_modulation_fwd
 from fla.ops.simple_gahd.gate import simple_gahd_prep_fwd
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
@@ -34,10 +34,10 @@ def chunk_simple_gahd_fwd(
     g_s: torch.Tensor,
     beta_h: torch.Tensor,
     beta_s: torch.Tensor,
-    lamb: torch.Tensor,
+    lamb: torch.Tensor | None,
     alpha: torch.Tensor,
-    u_: torch.Tensor,
-    v_: torch.Tensor,
+    u_: torch.Tensor | None,
+    v_: torch.Tensor | None,
     scale: float = 1.0,
     initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
     output_final_state: bool = False,
@@ -56,6 +56,7 @@ def chunk_simple_gahd_fwd(
     dt_bias_s: torch.Tensor | None = None,
     disable_recompute: bool = False,
     return_intermediate_states: bool = False,
+    use_modulation: bool = True,
 ):
     h0, s0 = (None, None) if initial_state is None else initial_state
 
@@ -141,14 +142,23 @@ def chunk_simple_gahd_fwd(
         chunk_indices=chunk_indices,
     )
 
-    q_tilde, d = simple_gahd_modulation_fwd(
-        q_hat=q_hat,
-        o_A=o_A,
-        lamb=lamb,
-        alpha=alpha,
-        u_=u_,
-        v_=v_,
-    )
+    if use_modulation:
+        q_tilde, d = simple_gahd_modulation_fwd(
+            q_hat=q_hat,
+            o_A=o_A,
+            lamb=lamb,
+            alpha=alpha,
+            u_=u_,
+            v_=v_,
+        )
+    else:
+        q_tilde = simple_gahd_linear_modulation_fwd(
+            q_hat=q_hat,
+            o_A=o_A,
+            alpha=alpha,
+        )
+        # reuse the saved residual slot to carry `o_A` into backward
+        d = o_A
 
     # stage 2: delta memory as strict KDA with scale = 1.0
     w, u, qg, kg, A_S, Akk = chunk_kda_fwd_intra(

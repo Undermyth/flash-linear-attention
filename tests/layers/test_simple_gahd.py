@@ -142,3 +142,85 @@ def test_simple_gahd_attention_mask(side: str):
                 got = padded_out[i:i + 1, max_len - length:]
             ref = layer(seq)[0]
             assert_close(f'o_{side}_{i}', ref, got, 0.01)
+
+
+def test_simple_gahd_no_modulation_params_and_init():
+    mod = _layer(use_modulation=True)
+    assert mod.alpha_proj.bias is None
+    assert hasattr(mod, 'lambda_proj') and hasattr(mod, 'u') and hasattr(mod, 'v')
+
+    lin = _layer(use_modulation=False)
+    param_names = {name for name, _ in lin.named_parameters()}
+    assert not hasattr(lin, 'lambda_proj')
+    assert not hasattr(lin, 'u')
+    assert not hasattr(lin, 'v')
+    assert 'u' not in param_names
+    assert 'v' not in param_names
+    assert not any(name.startswith('lambda_proj.') for name in param_names)
+    assert lin.alpha_proj.bias is not None
+    step_init = 1.0 - torch.sigmoid(lin.alpha_proj.bias)
+    torch.testing.assert_close(step_init, torch.full_like(step_init, 0.1), atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        pytest.param({'use_modulation': False}, id='default-mha'),
+        pytest.param({'use_modulation': False, 'num_v_heads': 4, 'expand_v': 1.5}, id='gva-expand_v'),
+        pytest.param({'use_modulation': False, 'safe_gate': True, 'lower_bound': -5.0}, id='safe_gate'),
+        pytest.param({'use_modulation': False, 'state_v_first': True}, id='state_v_first'),
+    ],
+)
+def test_simple_gahd_no_modulation_forward_backward(kwargs: dict):
+    torch.manual_seed(42)
+    layer = _layer(**kwargs).to(device=device, dtype=torch.bfloat16)
+    x = torch.randn(2, 100, HIDDEN_SIZE, device=device, dtype=torch.bfloat16, requires_grad=True)
+
+    o, _, _ = layer(x)
+    assert o.shape == x.shape
+    assert torch.isfinite(o).all()
+
+    o.float().pow(2).mean().backward()
+    assert torch.isfinite(x.grad).all()
+    for name, p in layer.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+
+def test_simple_gahd_no_modulation_chunk_recurrent_and_cache():
+    torch.manual_seed(42)
+    chunk = _layer(mode='chunk', use_modulation=False, num_v_heads=4, expand_v=1.5).to(device).eval()
+    recurrent = _layer(mode='fused_recurrent', use_modulation=False, num_v_heads=4, expand_v=1.5).to(device).eval()
+    recurrent.load_state_dict(chunk.state_dict())
+
+    x = torch.randn(2, 90, HIDDEN_SIZE, device=device)
+    with torch.no_grad():
+        assert_close('o_mode', chunk(x)[0], recurrent(x)[0], 0.02)
+
+    layer = _layer(layer_idx=0, use_modulation=False, num_v_heads=4, expand_v=1.5).to(device).eval()
+    with torch.no_grad():
+        full = layer(x)[0]
+        cache = Cache()
+        outputs = [layer(x[:, :70], past_key_values=cache, use_cache=True)[0]]
+        for t in range(70, 90):
+            outputs.append(layer(x[:, t:t + 1], past_key_values=cache, use_cache=True)[0])
+        assert_close('o_cache', full, torch.cat(outputs, 1), 0.01)
+
+
+def test_simple_gahd_no_modulation_disable_recompute_matches_default():
+    torch.manual_seed(42)
+    base = _layer(use_modulation=False).to(device=device, dtype=torch.bfloat16)
+    kept = _layer(use_modulation=False, disable_recompute=True).to(device=device, dtype=torch.bfloat16)
+    kept.load_state_dict(base.state_dict())
+
+    x = torch.randn(2, 70, HIDDEN_SIZE, device=device, dtype=torch.bfloat16)
+    outs, grads = [], []
+    for layer in (base, kept):
+        layer.zero_grad(set_to_none=True)
+        o, _, _ = layer(x)
+        o.float().pow(2).mean().backward()
+        outs.append(o.detach())
+        grads.append({name: p.grad.detach().clone() for name, p in layer.named_parameters()})
+
+    assert torch.equal(outs[0], outs[1])
+    for name, grad in grads[0].items():
+        assert_close(f'd{name}', grad, grads[1][name], 0.02)

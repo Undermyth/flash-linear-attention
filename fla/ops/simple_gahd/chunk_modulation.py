@@ -276,6 +276,143 @@ def simple_gahd_modulation_bwd_kernel(
         tl.atomic_add(p_dV_, b_dV_.to(p_dV_.dtype.element_ty), mask=m_r[:, None] & m_k[None, :])
 
 
+@triton.jit(do_not_specialize=['T'])
+def simple_gahd_linear_modulation_fwd_kernel(
+    q_hat,
+    o_A,
+    alpha,
+    q_tilde,
+    T,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+):
+    i_t = tl.program_id(0).to(tl.int64)
+    i_k = tl.program_id(1).to(tl.int64)
+    i_bhv = tl.program_id(2).to(tl.int64)
+    i_b, i_hv = i_bhv // HV, i_bhv % HV
+
+    base = (i_b * T * HV + i_hv) * K
+    q_hat += base
+    o_A += base
+    q_tilde += base
+    alpha += i_b * T * HV + i_hv
+
+    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+    o_k = i_k * BK + tl.arange(0, BK).to(tl.int64)
+    m_t = o_t < T
+    m_k = o_k < K
+    m = m_t[:, None] & m_k[None, :]
+
+    b_alpha = tl.load(alpha + o_t * HV, mask=m_t, other=0.0).to(tl.float32)
+    b_q_hat = tl.load(q_hat + o_t[:, None] * (HV * K) + o_k[None, :], mask=m, other=0.0).to(tl.float32)
+    b_o_A = tl.load(o_A + o_t[:, None] * (HV * K) + o_k[None, :], mask=m, other=0.0).to(tl.float32)
+
+    b_q_tilde = b_q_hat - (1.0 - b_alpha[:, None]) * b_o_A
+    p_q_tilde = q_tilde + o_t[:, None] * (HV * K) + o_k[None, :]
+    tl.store(p_q_tilde, b_q_tilde.to(p_q_tilde.dtype.element_ty), mask=m)
+
+
+@triton.jit(do_not_specialize=['T'])
+def simple_gahd_linear_modulation_bwd_kernel(
+    o_A,
+    alpha,
+    dq_tilde,
+    do_A,
+    dalpha,
+    T,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+):
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bhv = tl.program_id(1).to(tl.int64)
+    i_b, i_hv = i_bhv // HV, i_bhv % HV
+
+    base = (i_b * T * HV + i_hv) * K
+    o_A += base
+    dq_tilde += base
+    do_A += base
+    alpha += i_b * T * HV + i_hv
+    dalpha += i_b * T * HV + i_hv
+
+    o_t = i_t * BT + tl.arange(0, BT).to(tl.int64)
+    m_t = o_t < T
+    b_alpha = tl.load(alpha + o_t * HV, mask=m_t, other=0.0).to(tl.float32)
+    b_neg_step = -(1.0 - b_alpha[:, None])
+
+    b_dalpha = tl.zeros([BT], dtype=tl.float32)
+    for i_k in range(tl.cdiv(K, BK)):
+        o_k = i_k * BK + tl.arange(0, BK).to(tl.int64)
+        m_k = o_k < K
+        m = m_t[:, None] & m_k[None, :]
+        offs = o_t[:, None] * (HV * K) + o_k[None, :]
+
+        b_o_A = tl.load(o_A + offs, mask=m, other=0.0).to(tl.float32)
+        b_dq_tilde = tl.load(dq_tilde + offs, mask=m, other=0.0).to(tl.float32)
+
+        p_do_A = do_A + offs
+        tl.store(p_do_A, (b_neg_step * b_dq_tilde).to(p_do_A.dtype.element_ty), mask=m)
+        b_dalpha += tl.sum(b_dq_tilde * b_o_A, axis=1)
+
+    p_dalpha = dalpha + o_t * HV
+    tl.store(p_dalpha, b_dalpha.to(p_dalpha.dtype.element_ty), mask=m_t)
+
+
+@input_guard
+def simple_gahd_linear_modulation_fwd(
+    q_hat: torch.Tensor,
+    o_A: torch.Tensor,
+    alpha: torch.Tensor,
+) -> torch.Tensor:
+    B, T, HV, K = q_hat.shape
+    BT = 64
+    BK = min(triton.next_power_of_2(K), 128)
+    q_tilde = torch.empty_like(q_hat)
+
+    simple_gahd_linear_modulation_fwd_kernel[(triton.cdiv(T, BT), triton.cdiv(K, BK), B * HV)](
+        q_hat=q_hat,
+        o_A=o_A,
+        alpha=alpha,
+        q_tilde=q_tilde,
+        T=T,
+        HV=HV,
+        K=K,
+        BT=BT,
+        BK=BK,
+    )
+    return q_tilde
+
+
+@input_guard
+def simple_gahd_linear_modulation_bwd(
+    o_A: torch.Tensor,
+    alpha: torch.Tensor,
+    dq_tilde: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, T, HV, K = o_A.shape
+    BT = 64
+    BK = min(triton.next_power_of_2(K), 128)
+    do_A = torch.empty(B, T, HV, K, dtype=o_A.dtype, device=o_A.device)
+    dalpha = torch.empty(B, T, HV, dtype=torch.float, device=o_A.device)
+
+    simple_gahd_linear_modulation_bwd_kernel[(triton.cdiv(T, BT), B * HV)](
+        o_A=o_A,
+        alpha=alpha,
+        dq_tilde=dq_tilde,
+        do_A=do_A,
+        dalpha=dalpha,
+        T=T,
+        HV=HV,
+        K=K,
+        BT=BT,
+        BK=BK,
+    )
+    return do_A, dalpha
+
+
 @input_guard
 def simple_gahd_modulation_fwd(
     q_hat: torch.Tensor,

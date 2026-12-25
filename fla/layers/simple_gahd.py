@@ -59,6 +59,13 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
             Whether the short convolution has a bias. Default: `False`.
         antihebb_rank (int, Optional):
             Rank ``R`` of the low-rank query modulation. Default: 32.
+        use_modulation (bool, Optional):
+            Whether to apply per-channel query scaling (``lambda_proj``) and low-rank
+            nonlinear modulation (``u``, ``v``, GeLU). When `False`, uses linear
+            anti-Hebbian readout ``q_hat - (1 - alpha) * H_t q_hat`` without
+            ``lambda_proj``, ``u``, or ``v``, and adds a bias initialized to
+            ``log(9)`` to ``alpha_proj`` so the initial step size is ``0.1``.
+            Default: `True`.
         safe_gate (bool, Optional):
             Whether to enable M=16 TensorCore acceleration in Stage 2 for gates bounded
             in ``[lower_bound, 0)``. Requires ``lower_bound``. Default: `False`.
@@ -89,6 +96,7 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
         conv_size: int = 4,
         conv_bias: bool = False,
         antihebb_rank: int = 32,
+        use_modulation: bool = True,
         safe_gate: bool = False,
         lower_bound: float | None = None,
         state_v_first: bool = False,
@@ -106,6 +114,7 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
         self.num_heads = num_heads
         self.num_v_heads = num_v_heads if num_v_heads is not None else num_heads
         self.antihebb_rank = antihebb_rank
+        self.use_modulation = use_modulation
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
         self.state_v_first = state_v_first
@@ -184,16 +193,20 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
         self.dt_bias_h = self._init_dt_bias()
         self.dt_bias_s = self._init_dt_bias()
 
-        # low-rank query modulation parameters at value-head count HV
-        self.lambda_proj = nn.Sequential(
-            nn.Linear(hidden_size, self.head_k_dim, bias=False),
-            nn.Linear(self.head_k_dim, self.gate_dim, bias=True),
-        )
-        self.alpha_proj = nn.Linear(hidden_size, self.num_v_heads, bias=False)
-        self.u = nn.Parameter(torch.empty(self.num_v_heads, self.head_k_dim, antihebb_rank))
-        self.v = nn.Parameter(torch.empty(self.num_v_heads, antihebb_rank, self.head_k_dim))
-        nn.init.xavier_uniform_(self.u)
-        nn.init.xavier_uniform_(self.v)
+        # query modulation parameters at value-head count HV
+        self.alpha_proj = nn.Linear(hidden_size, self.num_v_heads, bias=not use_modulation)
+        if use_modulation:
+            self.lambda_proj = nn.Sequential(
+                nn.Linear(hidden_size, self.head_k_dim, bias=False),
+                nn.Linear(self.head_k_dim, self.gate_dim, bias=True),
+            )
+            self.u = nn.Parameter(torch.empty(self.num_v_heads, self.head_k_dim, antihebb_rank))
+            self.v = nn.Parameter(torch.empty(self.num_v_heads, antihebb_rank, self.head_k_dim))
+            nn.init.xavier_uniform_(self.u)
+            nn.init.xavier_uniform_(self.v)
+        else:
+            # initialize alpha ≈ 0.9 so the linear anti-Hebbian step size (1 - alpha) starts near 0.1
+            nn.init.constant_(self.alpha_proj.bias, math.log(9.0))
 
         self.g_proj = nn.Sequential(
             nn.Linear(hidden_size, self.head_v_dim, bias=False),
@@ -282,12 +295,17 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
         beta_h = self.bh_proj(hidden_states)
         beta_s = self.bs_proj(hidden_states)
 
-        lamb = self.lambda_proj(hidden_states).sigmoid() * 2
         alpha = self.alpha_proj(hidden_states).sigmoid()
 
         q, k = (rearrange(x, "... (h d) -> ... h d", d=self.head_k_dim) for x in (q, k))
         v = rearrange(v, "... (h d) -> ... h d", d=self.head_v_dim)
-        g_h, g_s, lamb = (rearrange(x, "... (h d) -> ... h d", d=self.head_k_dim) for x in (g_h, g_s, lamb))
+        g_h, g_s = (rearrange(x, "... (h d) -> ... h d", d=self.head_k_dim) for x in (g_h, g_s))
+
+        if self.use_modulation:
+            lamb = rearrange(self.lambda_proj(hidden_states).sigmoid() * 2, "... (h d) -> ... h d", d=self.head_k_dim)
+            u_, v_ = self.u, self.v
+        else:
+            lamb, u_, v_ = None, None, None
 
         if last_state is not None:
             h_state, s_state = last_state["recurrent_state"]
@@ -306,8 +324,8 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
                 beta_s=beta_s,
                 lamb=lamb,
                 alpha=alpha,
-                u_=self.u,
-                v_=self.v,
+                u_=u_,
+                v_=v_,
                 A_log_h=self.A_log_h,
                 dt_bias_h=self.dt_bias_h,
                 A_log_s=self.A_log_s,
@@ -322,6 +340,7 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
                 state_v_first=self.state_v_first,
                 cu_seqlens=cu_seqlens,
                 disable_recompute=self.disable_recompute,
+                use_modulation=self.use_modulation,
             )
         else:
             o, (h_state, s_state) = fused_recurrent_simple_gahd(
@@ -334,8 +353,8 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
                 beta_s=beta_s,
                 lamb=lamb,
                 alpha=alpha,
-                u_=self.u,
-                v_=self.v,
+                u_=u_,
+                v_=v_,
                 A_log_h=self.A_log_h,
                 dt_bias_h=self.dt_bias_h,
                 A_log_s=self.A_log_s,
@@ -348,6 +367,7 @@ class SimpleGatedAntiHebbDeltaAttention(nn.Module):
                 lower_bound=self.lower_bound,
                 state_v_first=self.state_v_first,
                 cu_seqlens=cu_seqlens,
+                use_modulation=self.use_modulation,
             )
 
         update_layer_cache(

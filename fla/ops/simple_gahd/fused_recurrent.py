@@ -26,7 +26,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
-from fla.ops.simple_gahd.chunk_modulation import simple_gahd_modulation_fwd
+from fla.ops.simple_gahd.chunk_modulation import simple_gahd_linear_modulation_fwd, simple_gahd_modulation_fwd
 from fla.ops.utils.op import exp
 from fla.ops.utils.softplus import softplus
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
@@ -179,10 +179,10 @@ def fused_recurrent_simple_gahd_fwd(
     g_s: torch.Tensor,
     beta_h: torch.Tensor,
     beta_s: torch.Tensor,
-    lamb: torch.Tensor,
+    lamb: torch.Tensor | None,
     alpha: torch.Tensor,
-    u_: torch.Tensor,
-    v_: torch.Tensor,
+    u_: torch.Tensor | None,
+    v_: torch.Tensor | None,
     A_log_h: torch.Tensor | None = None,
     dt_bias_h: torch.Tensor | None = None,
     A_log_s: torch.Tensor | None = None,
@@ -196,6 +196,7 @@ def fused_recurrent_simple_gahd_fwd(
     lower_bound: float | None = None,
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
+    use_modulation: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, T, H, K = q.shape
     HV = v.shape[2]
@@ -243,14 +244,21 @@ def fused_recurrent_simple_gahd_fwd(
         num_stages=3,
     )
 
-    q_tilde, _ = simple_gahd_modulation_fwd(
-        q_hat=q_hat,
-        o_A=o_A,
-        lamb=lamb,
-        alpha=alpha,
-        u_=u_,
-        v_=v_,
-    )
+    if use_modulation:
+        q_tilde, _ = simple_gahd_modulation_fwd(
+            q_hat=q_hat,
+            o_A=o_A,
+            lamb=lamb,
+            alpha=alpha,
+            u_=u_,
+            v_=v_,
+        )
+    else:
+        q_tilde = simple_gahd_linear_modulation_fwd(
+            q_hat=q_hat,
+            o_A=o_A,
+            alpha=alpha,
+        )
 
     # k_hv is already expanded and L2-normalized if requested; q_tilde must not be normalized
     o, st = fused_recurrent_kda_fwd(
@@ -290,10 +298,10 @@ class FusedRecurrentSimpleGAHDFunction(torch.autograd.Function):
         g_s: torch.Tensor,
         beta_h: torch.Tensor,
         beta_s: torch.Tensor,
-        lamb: torch.Tensor,
+        lamb: torch.Tensor | None,
         alpha: torch.Tensor,
-        u_: torch.Tensor,
-        v_: torch.Tensor,
+        u_: torch.Tensor | None,
+        v_: torch.Tensor | None,
         A_log_h: torch.Tensor | None,
         dt_bias_h: torch.Tensor | None,
         A_log_s: torch.Tensor | None,
@@ -308,6 +316,7 @@ class FusedRecurrentSimpleGAHDFunction(torch.autograd.Function):
         lower_bound: float | None,
         state_v_first: bool,
         cu_seqlens: torch.LongTensor | None,
+        use_modulation: bool,
     ):
         o, ht, st = fused_recurrent_simple_gahd_fwd(
             q=q,
@@ -334,6 +343,7 @@ class FusedRecurrentSimpleGAHDFunction(torch.autograd.Function):
             lower_bound=lower_bound,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
+            use_modulation=use_modulation,
         )
         return o, ht, st
 
@@ -357,10 +367,10 @@ def fused_recurrent_simple_gahd(
     g_s: torch.Tensor,
     beta_h: torch.Tensor,
     beta_s: torch.Tensor,
-    lamb: torch.Tensor,
-    alpha: torch.Tensor,
-    u_: torch.Tensor,
-    v_: torch.Tensor,
+    lamb: torch.Tensor | None = None,
+    alpha: torch.Tensor | None = None,
+    u_: torch.Tensor | None = None,
+    v_: torch.Tensor | None = None,
     scale: float | None = None,
     initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
     output_final_state: bool = False,
@@ -374,6 +384,7 @@ def fused_recurrent_simple_gahd(
     dt_bias_h: torch.Tensor | None = None,
     A_log_s: torch.Tensor | None = None,
     dt_bias_s: torch.Tensor | None = None,
+    use_modulation: bool = True,
     **kwargs,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, torch.Tensor | None]]:
     r"""Recurrent simple gated anti-Hebbian delta rule.
@@ -400,14 +411,14 @@ def fused_recurrent_simple_gahd(
         beta_s (torch.Tensor):
             Scalar input gate (or raw logits when ``use_beta_sigmoid_in_kernel=True``) for Stage 2,
             of shape ``[B, T, HV]``.
-        lamb (torch.Tensor):
-            Query skip weight of shape ``[B, T, HV, K]``.
+        lamb (torch.Tensor, Optional):
+            Query skip weight of shape ``[B, T, HV, K]``. Required when ``use_modulation=True``.
         alpha (torch.Tensor):
             Raw-query mixing weight of shape ``[B, T, HV]``.
-        u_ (torch.Tensor):
-            Low-rank read-out of shape ``[HV, K, R]``.
-        v_ (torch.Tensor):
-            Low-rank write-in of shape ``[HV, R, K]``.
+        u_ (torch.Tensor, Optional):
+            Low-rank read-out of shape ``[HV, K, R]``. Required when ``use_modulation=True``.
+        v_ (torch.Tensor, Optional):
+            Low-rank write-in of shape ``[HV, R, K]``. Required when ``use_modulation=True``.
         scale (float, Optional):
             Scale factor applied to ``q`` before Stage 1. Default: ``1 / sqrt(K)``.
         initial_state (tuple[torch.Tensor, torch.Tensor], Optional):
@@ -440,6 +451,10 @@ def fused_recurrent_simple_gahd(
             Stage 2 gate scale parameter of shape ``[HV]`` for ``use_gate_in_kernel=True``. Default: `None`.
         dt_bias_s (torch.Tensor, Optional):
             Stage 2 gate bias parameter of shape ``[HV * K]`` for ``use_gate_in_kernel=True``. Default: `None`.
+        use_modulation (bool, Optional):
+            Whether to apply per-channel query scaling and low-rank nonlinear modulation.
+            When `False`, uses linear anti-Hebbian readout ``q_hat - (1 - alpha) * H_t q_hat``.
+            Default: `True`.
 
     Returns:
         o (torch.Tensor):
@@ -452,7 +467,6 @@ def fused_recurrent_simple_gahd(
     assert v.ndim == 4, f"v must be 4D [B, T, HV, V], got shape {tuple(v.shape)}"
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[-1]
-    R = u_.shape[-1]
     assert q.shape == k.shape, f"q and k must have the same shape, got q={q.shape} vs k={k.shape}"
     assert v.shape[:2] == (B, T), f"v must have leading shape {(B, T)}, got {tuple(v.shape[:2])}"
     assert K <= 256, f"Currently we only support key headdim <=256 for simple GAHD, got {K}."
@@ -465,10 +479,19 @@ def fused_recurrent_simple_gahd(
     assert g_s.shape == (B, T, HV, K), f"g_s must have shape {(B, T, HV, K)}, got {tuple(g_s.shape)}"
     assert beta_h.shape == (B, T, HV), f"beta_h must have shape {(B, T, HV)}, got {tuple(beta_h.shape)}"
     assert beta_s.shape == (B, T, HV), f"beta_s must have shape {(B, T, HV)}, got {tuple(beta_s.shape)}"
-    assert lamb.shape == (B, T, HV, K), f"lamb must have shape {(B, T, HV, K)}, got {tuple(lamb.shape)}"
-    assert alpha.shape == (B, T, HV), f"alpha must have shape {(B, T, HV)}, got {tuple(alpha.shape)}"
-    assert u_.shape == (HV, K, R), f"u_ must have shape {(HV, K, R)}, got {tuple(u_.shape)}"
-    assert v_.shape == (HV, R, K), f"v_ must have shape {(HV, R, K)}, got {tuple(v_.shape)}"
+    assert alpha is not None and alpha.shape == (B, T, HV), (
+        f"alpha must have shape {(B, T, HV)}, got {None if alpha is None else tuple(alpha.shape)}"
+    )
+    if use_modulation:
+        assert lamb is not None and lamb.shape == (B, T, HV, K), (
+            f"lamb must have shape {(B, T, HV, K)}, got {None if lamb is None else tuple(lamb.shape)}"
+        )
+        assert u_ is not None and v_ is not None, "u_ and v_ must be provided when use_modulation=True"
+        R = u_.shape[-1]
+        assert u_.shape == (HV, K, R), f"u_ must have shape {(HV, K, R)}, got {tuple(u_.shape)}"
+        assert v_.shape == (HV, R, K), f"v_ must have shape {(HV, R, K)}, got {tuple(v_.shape)}"
+    else:
+        lamb, u_, v_ = None, None, None
 
     if cu_seqlens is not None:
         if q.shape[0] != 1:
@@ -512,6 +535,6 @@ def fused_recurrent_simple_gahd(
         A_log_h, dt_bias_h, A_log_s, dt_bias_s,
         scale, h0, s0, output_final_state,
         use_qk_l2norm_in_kernel, use_gate_in_kernel, use_beta_sigmoid_in_kernel,
-        lower_bound, state_v_first, cu_seqlens,
+        lower_bound, state_v_first, cu_seqlens, use_modulation,
     )
     return o, (ht, st)
