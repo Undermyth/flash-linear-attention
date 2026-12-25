@@ -50,6 +50,7 @@ from .rodimus import RodimusAttention, SlidingWindowSharedKeyAttention
 from .rwkv6 import RWKV6Attention
 from .rwkv7 import RWKV7Attention
 from .simple_gahd import SimpleGatedAntiHebbDeltaAttention
+from .simple_gahn import SimpleGatedAntiHebbAttention
 from .stickbreaking_attn import StickBreakingAttention
 from .wall_attn import WallAttention
 from .yoco import YOCOCrossAttention, YOCOGatedRetention, YOCOSharedKVBuilder
@@ -97,6 +98,7 @@ __all__ = [
     'Raven',
     'ReBasedLinearAttention',
     'RodimusAttention',
+    'SimpleGatedAntiHebbAttention',
     'SimpleGatedAntiHebbDeltaAttention',
     'SlidingWindowSharedKeyAttention',
     'StickBreakingAttention',
