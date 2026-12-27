@@ -8,6 +8,8 @@
 from fla.models.abc import ABCConfig, ABCForCausalLM, ABCModel
 from fla.models.bitnet import BitNetConfig, BitNetForCausalLM, BitNetModel
 from fla.models.cat import CATConfig, CATForCausalLM, CATModel
+from fla.models.ccq_gdn import CCQGDNConfig, CCQGDNForCausalLM, CCQGDNModel
+from fla.models.ccq_gla import CCQGLAConfig, CCQGLAForCausalLM, CCQGLAModel
 from fla.models.comba import CombaConfig, CombaForCausalLM, CombaModel
 from fla.models.cyfa import CyclicFlowAttentionConfig, CyclicFlowAttentionForCausalLM, CyclicFlowAttentionModel
 from fla.models.delta_net import DeltaNetConfig, DeltaNetForCausalLM, DeltaNetModel
@@ -75,6 +77,12 @@ __all__ = [
     'CATConfig',
     'CATForCausalLM',
     'CATModel',
+    'CCQGDNConfig',
+    'CCQGDNForCausalLM',
+    'CCQGDNModel',
+    'CCQGLAConfig',
+    'CCQGLAForCausalLM',
+    'CCQGLAModel',
     'CombaConfig',
     'CombaForCausalLM',
     'CombaModel',

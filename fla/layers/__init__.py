@@ -9,6 +9,8 @@ from .abc import ABCAttention
 from .attn import Attention
 from .based import BasedLinearAttention
 from .bitattn import BitAttention
+from .ccq_gdn import CCQGDN
+from .ccq_gla import CCQGLA
 from .comba import Comba
 from .cyfa import CyclicFlowAttention
 from .delta_net import DeltaNet
@@ -56,6 +58,8 @@ from .wall_attn import WallAttention
 from .yoco import YOCOCrossAttention, YOCOGatedRetention, YOCOSharedKVBuilder
 
 __all__ = [
+    'CCQGDN',
+    'CCQGLA',
     'ABCAttention',
     'Attention',
     'BasedLinearAttention',

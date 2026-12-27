@@ -9,6 +9,14 @@ from fla.ops.abc import chunk_abc
 from fla.ops.attn import parallel_attn
 from fla.ops.attnres import fused_attnres
 from fla.ops.based import fused_chunk_based, parallel_based
+from fla.ops.ccq import (
+    chunk_ccq_gdn,
+    chunk_ccq_gla,
+    fused_chunk_ccq_gdn,
+    fused_chunk_ccq_gla,
+    fused_recurrent_ccq_gdn,
+    fused_recurrent_ccq_gla,
+)
 from fla.ops.comba import chunk_comba, fused_recurrent_comba
 from fla.ops.cyfa import chunk_cyfa, fused_recurrent_cyfa
 from fla.ops.delta_rule import chunk_delta_rule, fused_chunk_delta_rule, fused_recurrent_delta_rule
@@ -50,6 +58,8 @@ from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decode
 
 __all__ = [
     'chunk_abc',
+    'chunk_ccq_gdn',
+    'chunk_ccq_gla',
     'chunk_comba',
     'chunk_cyfa',
     'chunk_delta_rule',
@@ -76,6 +86,8 @@ __all__ = [
     'chunk_triadic_gdn',
     'fused_attnres',
     'fused_chunk_based',
+    'fused_chunk_ccq_gdn',
+    'fused_chunk_ccq_gla',
     'fused_chunk_delta_rule',
     'fused_chunk_gla',
     'fused_chunk_linear_attn',
@@ -83,6 +95,8 @@ __all__ = [
     'fused_chunk_simple_gla',
     'fused_hc_post',
     'fused_hc_pre',
+    'fused_recurrent_ccq_gdn',
+    'fused_recurrent_ccq_gla',
     'fused_recurrent_comba',
     'fused_recurrent_cyfa',
     'fused_recurrent_delta_rule',
