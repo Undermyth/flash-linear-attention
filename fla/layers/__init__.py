@@ -6,6 +6,8 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from .abc import ABCAttention
+from .ahdn import AntiHebbDeltaAttention
+from .ahn import AntiHebbAttention
 from .attn import Attention
 from .based import BasedLinearAttention
 from .bitattn import BitAttention
@@ -61,6 +63,8 @@ __all__ = [
     'CCQGDN',
     'CCQGLA',
     'ABCAttention',
+    'AntiHebbAttention',
+    'AntiHebbDeltaAttention',
     'Attention',
     'BasedLinearAttention',
     'BitAttention',

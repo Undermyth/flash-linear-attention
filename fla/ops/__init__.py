@@ -6,6 +6,8 @@
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
 from fla.ops.abc import chunk_abc
+from fla.ops.ahdn import chunk_ahdn, fused_recurrent_ahdn
+from fla.ops.ahn import chunk_ahn, fused_recurrent_ahn
 from fla.ops.attn import parallel_attn
 from fla.ops.attnres import fused_attnres
 from fla.ops.based import fused_chunk_based, parallel_based
@@ -58,6 +60,8 @@ from fla.ops.wall_attn import parallel_wall_attn, parallel_wall_attn_decode
 
 __all__ = [
     'chunk_abc',
+    'chunk_ahdn',
+    'chunk_ahn',
     'chunk_ccq_gdn',
     'chunk_ccq_gla',
     'chunk_comba',
@@ -95,6 +99,8 @@ __all__ = [
     'fused_chunk_simple_gla',
     'fused_hc_post',
     'fused_hc_pre',
+    'fused_recurrent_ahdn',
+    'fused_recurrent_ahn',
     'fused_recurrent_ccq_gdn',
     'fused_recurrent_ccq_gla',
     'fused_recurrent_comba',
